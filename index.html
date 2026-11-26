@@ -120,6 +120,11 @@
           <button class="icon-button hidden" id="logoutBtn" title="Sair" aria-label="Sair">
             <i data-lucide="log-out"></i>
           </button>
+          <button class="import-button" id="trackingLocationImportBtn" type="button" title="Importar CSV, Excel ou ZIP para completar cidades e bairros">
+            <i data-lucide="map-pin"></i>
+            <span>Rastreio cidades</span>
+          </button>
+          <input class="hidden" id="trackingLocationFileInput" type="file" accept=".csv,.xlsx,.xls,.zip,application/zip,application/x-zip-compressed">
           <label class="import-button" id="dropZone">
             <i data-lucide="upload-cloud"></i>
             <span>Importar expectativa do dia</span>
@@ -585,8 +590,6 @@
             </div>
             <div class="tracking-location-actions">
               <small id="trackingLocationCount">0 BRs no mapa</small>
-              <button class="text-button" id="trackingLocationImportBtn" type="button">Importar planilha de rastreio</button>
-              <input class="hidden" id="trackingLocationFileInput" type="file" accept=".csv,.xlsx,.xls,.zip,application/zip,application/x-zip-compressed">
             </div>
           </div>
           <p class="muted" id="trackingLocationMessage" aria-live="polite">Importe a planilha auxiliar para preencher cidade e bairro pela BR.</p>
@@ -716,6 +719,6 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
   <script src="driver-db.js"></script>
-  <script src="app.js?v=tracking-location-zip-20261126"></script>
+  <script src="app.js?v=tracking-location-indexeddb-20261126"></script>
 </body>
 </html>

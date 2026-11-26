@@ -26,6 +26,8 @@
   let localEditVersion = 0;
   let lastCloudSavedVersion = 0;
   let importInProgress = false;
+  let trackingLocationDbPromise = null;
+  let trackingLocationLoadPromise = null;
   let iconRefreshFrame = null;
   let textRepairPerformed = false;
   let managerRefreshTimer = null;
@@ -253,6 +255,9 @@
   const MANUAL_CEP_KEY = 'txf-plus-manual-cep-registry-v1';
   const AVULSO_KEY = 'txf-plus-avulso-registry-v1';
   const TRACKING_LOCATION_KEY = 'txf-plus-tracking-location-registry-v1';
+  const TRACKING_LOCATION_DB_NAME = 'txf-plus-local-data-v1';
+  const TRACKING_LOCATION_STORE = 'registries';
+  const TRACKING_LOCATION_DB_KEY = 'tracking-location-registry';
 
   const HISTORY_LIMIT = 120;
 
@@ -456,20 +461,91 @@
     }, {});
   }
 
-  function loadTrackingLocationRegistry() {
-    try {
-      state.trackingLocationRegistry = normalizeTrackingLocationRegistry(JSON.parse(localStorage.getItem(TRACKING_LOCATION_KEY) || '{}'));
-    } catch (error) {
-      state.trackingLocationRegistry = {};
+  function openTrackingLocationDb() {
+    if (!window.indexedDB) return Promise.reject(new Error('Este navegador não oferece armazenamento IndexedDB.'));
+    if (!trackingLocationDbPromise) {
+      trackingLocationDbPromise = new Promise((resolve, reject) => {
+        const request = window.indexedDB.open(TRACKING_LOCATION_DB_NAME, 1);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(TRACKING_LOCATION_STORE)) {
+            db.createObjectStore(TRACKING_LOCATION_STORE, { keyPath: 'key' });
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          db.onversionchange = () => {
+            db.close();
+            trackingLocationDbPromise = null;
+          };
+          resolve(db);
+        };
+        request.onerror = () => {
+          trackingLocationDbPromise = null;
+          reject(request.error || new Error('Não foi possível abrir o banco local de rastreios.'));
+        };
+      });
     }
+    return trackingLocationDbPromise;
+  }
+
+  async function readTrackingLocationRegistryFromDb() {
+    const db = await openTrackingLocationDb();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(TRACKING_LOCATION_STORE, 'readonly');
+      const request = transaction.objectStore(TRACKING_LOCATION_STORE).get(TRACKING_LOCATION_DB_KEY);
+      let registry = {};
+      request.onsuccess = () => { registry = request.result?.value || {}; };
+      transaction.oncomplete = () => resolve(registry);
+      transaction.onerror = () => reject(transaction.error || new Error('Não foi possível ler o mapa de rastreios.'));
+      transaction.onabort = () => reject(transaction.error || new Error('A leitura do mapa de rastreios foi cancelada.'));
+    });
+  }
+
+  async function writeTrackingLocationRegistryToDb(registry) {
+    const db = await openTrackingLocationDb();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(TRACKING_LOCATION_STORE, 'readwrite');
+      transaction.objectStore(TRACKING_LOCATION_STORE).put({ key: TRACKING_LOCATION_DB_KEY, value: registry });
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error('Não foi possível salvar o mapa de rastreios.'));
+      transaction.onabort = () => reject(transaction.error || new Error('O salvamento do mapa de rastreios foi cancelado.'));
+    });
+  }
+
+  function removeLegacyTrackingLocationRegistry() {
+    try { localStorage.removeItem(TRACKING_LOCATION_KEY); } catch (error) { /* armazenamento legado pode estar bloqueado */ }
+  }
+
+  function loadTrackingLocationRegistry() {
+    if (trackingLocationLoadPromise) return trackingLocationLoadPromise;
+    trackingLocationLoadPromise = (async () => {
+      let legacy = {};
+      try { legacy = JSON.parse(localStorage.getItem(TRACKING_LOCATION_KEY) || '{}'); } catch (error) {}
+      try {
+        const stored = await readTrackingLocationRegistryFromDb();
+        state.trackingLocationRegistry = mergeTrackingLocationRegistries(legacy, stored);
+        await persistTrackingLocationRegistry();
+      } catch (error) {
+        state.trackingLocationRegistry = normalizeTrackingLocationRegistry(legacy);
+        console.warn('loadTrackingLocationRegistry', error);
+        if (Object.keys(legacy).length) {
+          setTrackingLocationMessage('Não foi possível migrar o mapa local de BRs. Mantenha esta guia aberta e tente importar novamente.', 'error');
+        }
+      }
+      return state.trackingLocationRegistry;
+    })();
+    return trackingLocationLoadPromise;
   }
 
   function normalizedTrackingLocationRegistry() {
     return normalizeTrackingLocationRegistry(state.trackingLocationRegistry);
   }
 
-  function persistTrackingLocationRegistry() {
-    localStorage.setItem(TRACKING_LOCATION_KEY, JSON.stringify(normalizedTrackingLocationRegistry()));
+  async function persistTrackingLocationRegistry() {
+    const registry = normalizedTrackingLocationRegistry();
+    await writeTrackingLocationRegistryToDb(registry);
+    removeLegacyTrackingLocationRegistry();
   }
 
   function trackingLocationKey(value) {
@@ -538,7 +614,7 @@
     }
   }
 
-  function importTrackingLocations(rows, filename) {
+  async function importTrackingLocations(rows, filename) {
     const groups = new Map();
     rows.forEach(row => {
       const source = `${row.__file || filename}\u0000${row.__sheet || ''}`;
@@ -581,7 +657,7 @@
     if (!importedTrackings.length) throw new Error('Nenhuma linha com BR e cidade ou bairro preenchidos foi encontrada.');
 
     state.trackingLocationRegistry = mergeTrackingLocationRegistries(state.trackingLocationRegistry, incoming);
-    persistTrackingLocationRegistry();
+    await persistTrackingLocationRegistry();
     applyTrackingLocationRegistryToRows();
     const expectationTrackings = new Set(state.rows.map(row => trackingLocationKey(value(row, 'tracking'))).filter(Boolean));
     const matched = importedTrackings.filter(tracking => expectationTrackings.has(tracking)).length;
@@ -601,7 +677,7 @@
         rows = [];
         await importExpectationFile(file, rows);
       }
-      const result = importTrackingLocations(rows, file.name);
+      const result = await importTrackingLocations(rows, file.name);
       renderAll();
       const unmatched = result.imported - result.matched;
       setTrackingLocationMessage(
@@ -1042,7 +1118,7 @@
     }
     setAuthUi(session);
     setAuthMessage('Acesso liberado.', 'ok');
-    startApp();
+    await startApp();
   }
 
   async function handleAuthSubmit(event) {
@@ -1322,7 +1398,7 @@
     return Array.isArray(data) && data.length ? data[0].payload : null;
   }
 
-  function mergeProtectedDataFromPayload(payload, options = {}) {
+  async function mergeProtectedDataFromPayload(payload, options = {}) {
     if (!payload) return false;
     const cloudRows = Array.isArray(payload.rows) ? payload.rows : [];
     const remoteTreatments = mergeTreatmentRegistries(
@@ -1347,7 +1423,7 @@
       payload.trackingLocationRegistry || {},
       state.trackingLocationRegistry || {}
     );
-    persistTrackingLocationRegistry();
+    await persistTrackingLocationRegistry();
     if (options.applyToRows && state.rows.length) {
       applyManualCepRegistryToRows();
       applyTrackingLocationRegistryToRows();
@@ -1362,7 +1438,7 @@
     if (!currentSession?.access_token || !supabaseClient) return true;
     try {
       const payload = await fetchLatestCloudPayload();
-      if (payload) mergeProtectedDataFromPayload(payload, options);
+      if (payload) await mergeProtectedDataFromPayload(payload, options);
       return true;
     } catch (error) {
       console.warn('syncProtectedDataFromCloud', error);
@@ -1371,7 +1447,7 @@
     }
   }
 
-  function applyCloudRows(payload) {
+  async function applyCloudRows(payload) {
     const rows = Array.isArray(payload?.rows) ? payload.rows : [];
     state.rows = rows;
     state.headers = ['tracking', 'status', 'cep', 'city', 'bairro', 'driverId', 'driver'];
@@ -1402,7 +1478,7 @@
       payload?.trackingLocationRegistry || {},
       state.trackingLocationRegistry || {}
     );
-    persistTrackingLocationRegistry();
+    await persistTrackingLocationRegistry();
     state.treatmentRegistry = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(rows),
       payload?.treatmentRegistry || {},
@@ -1476,7 +1552,7 @@
     try {
       if (!state.rows.length) {
         const latestPayload = await fetchLatestCloudPayload();
-        if (latestPayload) applyCloudRows(latestPayload);
+        if (latestPayload) await applyCloudRows(latestPayload);
       }
       captureTreatmentRegistryFromRows();
       setCloudStatus('Nuvem: sincronizando tratativas antes de salvar...', 'warn');
@@ -1578,7 +1654,7 @@
         if (!options.silent) setCloudStatus('Nuvem: nenhuma importação salva ainda.', 'warn');
         return false;
       }
-      applyCloudRows(data[0].payload);
+      await applyCloudRows(data[0].payload);
       const savedAt = data[0].updated_at || data[0].payload?.savedAt;
       setCloudStatus(`Nuvem: importação carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
       if (options.openDashboard) setView('dashboard', { persist: false });
@@ -4858,10 +4934,11 @@
   }
 
 
-  function startApp() {
+  async function startApp() {
     if (appStarted) {
       setAuthUi(currentSession);
       loadAvulsoRegistry();
+      await loadTrackingLocationRegistry();
       renderAll();
       loadCloudState({ silent: true });
       return;
@@ -4869,7 +4946,7 @@
     appStarted = true;
     loadManualCepRegistry();
     loadAvulsoRegistry();
-    loadTrackingLocationRegistry();
+    await loadTrackingLocationRegistry();
     loadHistory();
     installCloudSaveExitGuard();
     try {
