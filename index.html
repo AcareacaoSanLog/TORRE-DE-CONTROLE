@@ -16,7 +16,7 @@
       } catch (error) {}
     }());
   </script>
-  <link rel="stylesheet" href="styles.css?v=avulsos-received-kpi-20261118">
+  <link rel="stylesheet" href="styles.css?v=tracking-location-import-20261126">
 </head>
 <body class="auth-locked auth-checking">
   <section class="auth-screen" id="authScreen">
@@ -577,6 +577,21 @@
       </section>
 
       <section class="view" id="cities">
+        <section class="panel tracking-location-import">
+          <div class="panel-head">
+            <div>
+              <h3>Adicionar rastreio por BR</h3>
+              <p class="muted">Importe CSV, Excel (XLS/XLSX) ou ZIP com esses arquivos. São usadas as colunas shipment_id (ou BR), buyer_address_city_name e neighborhood; cidade e bairro existentes na expectativa são preservados.</p>
+            </div>
+            <div class="tracking-location-actions">
+              <small id="trackingLocationCount">0 BRs no mapa</small>
+              <button class="text-button" id="trackingLocationImportBtn" type="button">Importar planilha de rastreio</button>
+              <input class="hidden" id="trackingLocationFileInput" type="file" accept=".csv,.xlsx,.xls,.zip,application/zip,application/x-zip-compressed">
+            </div>
+          </div>
+          <p class="muted" id="trackingLocationMessage" aria-live="polite">Importe a planilha auxiliar para preencher cidade e bairro pela BR.</p>
+        </section>
+
         <div class="grid-2">
           <section class="panel">
             <div class="panel-head">
@@ -697,10 +712,10 @@
 
   <script src="vendor/xlsx.full.min.js"></script>
   <script src="vendor/lucide.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
   <script src="driver-db.js"></script>
-  <script src="app.js?v=avulso-copy-received-20261118"></script>
+  <script src="app.js?v=tracking-location-zip-20261126"></script>
 </body>
 </html>

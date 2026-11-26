@@ -57,6 +57,7 @@
     avulsoRegistry: {},
     treatmentRegistry: {},
     manualCepRegistry: {},
+    trackingLocationRegistry: {},
     routeCity: '',
     routeCities: [],
     routeViewMode: 'grid',
@@ -189,6 +190,10 @@
     manualCepMessage: document.getElementById('manualCepMessage'),
     manualCepCount: document.getElementById('manualCepCount'),
     manualCepTable: document.getElementById('manualCepTable'),
+    trackingLocationFileInput: document.getElementById('trackingLocationFileInput'),
+    trackingLocationImportBtn: document.getElementById('trackingLocationImportBtn'),
+    trackingLocationMessage: document.getElementById('trackingLocationMessage'),
+    trackingLocationCount: document.getElementById('trackingLocationCount'),
     driverTable: document.getElementById('driverTable'),
     searchInput: document.getElementById('searchInput'),
     searchResults: document.getElementById('searchResults'),
@@ -247,16 +252,17 @@
   const HISTORY_KEY = 'txf-plus-import-history-v1';
   const MANUAL_CEP_KEY = 'txf-plus-manual-cep-registry-v1';
   const AVULSO_KEY = 'txf-plus-avulso-registry-v1';
+  const TRACKING_LOCATION_KEY = 'txf-plus-tracking-location-registry-v1';
 
   const HISTORY_LIMIT = 120;
 
   const columnHints = {
     status: ['status', 'shipment status', 'current status', 'delivery status', 'station status'],
-    city: ['cidade', 'city', 'buyer city', 'receiver city', 'recipient city'],
+    city: ['cidade', 'city', 'buyer city', 'buyer_address_city_name', 'receiver city', 'recipient city'],
     bairro: ['bairro', 'district', 'neighborhood', 'receiver district', 'recipient district'],
     driverId: ['driver id', 'driver_id', 'driverid', 'id driver', 'id motorista', 'motorista id'],
     driver: ['driver name', 'nome do motorista', 'motorista', 'driver'],
-    tracking: ['sls tracking', 'tracking', 'rastreio', 'awb', 'br', 'order id', 'shipment id'],
+    tracking: ['sls tracking', 'tracking', 'rastreio', 'awb', 'br', 'order id', 'shipment id', 'shipment_id'],
     cep: ['zipcode name', 'zipcode', 'zip code', 'cep', 'postal code', 'coluna 1']
   };
 
@@ -431,6 +437,190 @@
 
   function persistManualCepRegistry() {
     localStorage.setItem(MANUAL_CEP_KEY, JSON.stringify(normalizedManualCepRegistry()));
+  }
+
+  function normalizeTrackingLocationRegistry(registry) {
+    return Object.entries(registry || {}).reduce((normalized, [key, item]) => {
+      const tracking = trackingLocationKey(item?.tracking || key);
+      if (!tracking) return normalized;
+      const city = clean(item?.city || item?.buyer_address_city_name || '');
+      const bairro = clean(item?.bairro || item?.neighborhood || '');
+      if (!city && !bairro) return normalized;
+      normalized[tracking] = {
+        tracking,
+        city,
+        bairro,
+        updatedAt: item?.updatedAt || item?.createdAt || new Date().toISOString()
+      };
+      return normalized;
+    }, {});
+  }
+
+  function loadTrackingLocationRegistry() {
+    try {
+      state.trackingLocationRegistry = normalizeTrackingLocationRegistry(JSON.parse(localStorage.getItem(TRACKING_LOCATION_KEY) || '{}'));
+    } catch (error) {
+      state.trackingLocationRegistry = {};
+    }
+  }
+
+  function normalizedTrackingLocationRegistry() {
+    return normalizeTrackingLocationRegistry(state.trackingLocationRegistry);
+  }
+
+  function persistTrackingLocationRegistry() {
+    localStorage.setItem(TRACKING_LOCATION_KEY, JSON.stringify(normalizedTrackingLocationRegistry()));
+  }
+
+  function trackingLocationKey(value) {
+    return clean(value).toUpperCase().replace(/\s+/g, '');
+  }
+
+  function mergeTrackingLocationRegistries(...registries) {
+    const merged = {};
+    registries.forEach(registry => {
+      Object.entries(normalizeTrackingLocationRegistry(registry)).forEach(([tracking, incoming]) => {
+        const current = merged[tracking];
+        if (!current || registryDateMs(incoming.updatedAt) >= registryDateMs(current.updatedAt)) {
+          merged[tracking] = {
+            ...current,
+            ...incoming,
+            city: incoming.city || current?.city || '',
+            bairro: incoming.bairro || current?.bairro || ''
+          };
+        }
+      });
+    });
+    return merged;
+  }
+
+  function hasLocationValue(value, fallback) {
+    const normalized = removeAccents(value).trim().toLowerCase();
+    return Boolean(normalized && normalized !== removeAccents(fallback).trim().toLowerCase() && normalized !== '(vazio)');
+  }
+
+  function applyTrackingLocationRegistryToRows() {
+    if (!state.rows.length) return;
+    state.rows.forEach(row => {
+      const entry = state.trackingLocationRegistry?.[trackingLocationKey(value(row, 'tracking'))];
+      if (!entry) return;
+      if (entry.city && !hasLocationValue(raw(row, 'city'), 'Sem cidade')) row.city = entry.city;
+      if (entry.bairro && !hasLocationValue(raw(row, 'bairro'), 'Sem bairro')) row.bairro = entry.bairro;
+    });
+  }
+
+  function normalizedLocationHeader(header) {
+    return removeAccents(header).replace(/[^a-z0-9]/g, '');
+  }
+
+  function findLocationColumn(headers, aliases) {
+    const normalizedAliases = new Set(aliases.map(normalizedLocationHeader));
+    return headers.find(header => normalizedAliases.has(normalizedLocationHeader(header))) || '';
+  }
+
+  function setTrackingLocationMessage(message, type = '') {
+    if (!els.trackingLocationMessage) return;
+    els.trackingLocationMessage.textContent = message;
+    els.trackingLocationMessage.className = type ? `muted ${type}` : 'muted';
+  }
+
+  function renderTrackingLocationStatus() {
+    const registry = normalizedTrackingLocationRegistry();
+    const trackingSet = new Set(state.rows.map(row => trackingLocationKey(value(row, 'tracking'))).filter(Boolean));
+    const matched = Object.keys(registry).filter(tracking => trackingSet.has(tracking)).length;
+    if (els.trackingLocationCount) {
+      els.trackingLocationCount.textContent = `${number(Object.keys(registry).length)} BRs no mapa`;
+    }
+    if (els.trackingLocationMessage && !els.trackingLocationMessage.dataset.customMessage) {
+      els.trackingLocationMessage.textContent = Object.keys(registry).length
+        ? `${number(matched)} BRs do mapa correspondem à expectativa carregada.`
+        : 'Importe a planilha auxiliar para preencher cidade e bairro pela BR.';
+    }
+  }
+
+  function importTrackingLocations(rows, filename) {
+    const groups = new Map();
+    rows.forEach(row => {
+      const source = `${row.__file || filename}\u0000${row.__sheet || ''}`;
+      if (!groups.has(source)) groups.set(source, []);
+      groups.get(source).push(row);
+    });
+
+    const updatedAt = new Date().toISOString();
+    const incoming = {};
+    let validRows = 0;
+    let supportedGroups = 0;
+    groups.forEach(groupRows => {
+      const headers = Object.keys(groupRows[0] || {}).filter(header => !header.startsWith('__'));
+      const trackingColumn = findLocationColumn(headers, ['BR', 'shipment_id', 'shipment id', 'tracking', 'tracking_code', 'sls tracking', 'rastreio']);
+      const cityColumn = findLocationColumn(headers, ['buyer_address_city_name', 'cidade', 'city']);
+      const bairroColumn = findLocationColumn(headers, ['neighborhood', 'bairro', 'district']);
+      if (!trackingColumn || !cityColumn || !bairroColumn) return;
+      supportedGroups += 1;
+
+      groupRows.forEach(row => {
+        const tracking = trackingLocationKey(row[trackingColumn]);
+        const city = clean(row[cityColumn]);
+        const bairro = clean(row[bairroColumn]);
+        if (!tracking || (!city && !bairro)) return;
+        const current = incoming[tracking];
+        incoming[tracking] = {
+          tracking,
+          city: city || current?.city || '',
+          bairro: bairro || current?.bairro || '',
+          updatedAt
+        };
+        validRows += 1;
+      });
+    });
+
+    if (!supportedGroups) {
+      throw new Error('Colunas necessárias não encontradas. A planilha precisa ter BR ou shipment_id, buyer_address_city_name e neighborhood.');
+    }
+    const importedTrackings = Object.keys(incoming);
+    if (!importedTrackings.length) throw new Error('Nenhuma linha com BR e cidade ou bairro preenchidos foi encontrada.');
+
+    state.trackingLocationRegistry = mergeTrackingLocationRegistries(state.trackingLocationRegistry, incoming);
+    persistTrackingLocationRegistry();
+    applyTrackingLocationRegistryToRows();
+    const expectationTrackings = new Set(state.rows.map(row => trackingLocationKey(value(row, 'tracking'))).filter(Boolean));
+    const matched = importedTrackings.filter(tracking => expectationTrackings.has(tracking)).length;
+    return { filename, validRows, imported: importedTrackings.length, matched, ignoredGroups: groups.size - supportedGroups };
+  }
+
+  async function handleTrackingLocationFile(file) {
+    if (!file || importInProgress) return;
+    setImportBusy(true, `Importação: lendo localização por BR (${file.name})...`);
+    await nextFrame();
+    try {
+      let rows;
+      try {
+        rows = await importFilesWithWorker([file]);
+      } catch (workerError) {
+        if (typeof XLSX === 'undefined') throw workerError;
+        rows = [];
+        await importExpectationFile(file, rows);
+      }
+      const result = importTrackingLocations(rows, file.name);
+      renderAll();
+      const unmatched = result.imported - result.matched;
+      setTrackingLocationMessage(
+        `${number(result.imported)} BRs importadas. ${number(result.matched)} encontradas na expectativa e atualizadas. ${number(unmatched)} sem correspondência na expectativa atual.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`,
+        'ok'
+      );
+      if (state.rows.length) scheduleCloudSave(900);
+      else setCloudStatus('Mapa de rastreio salvo neste navegador. Ele será enviado à nuvem após carregar uma expectativa.', 'warn');
+      renderTrackingLocationStatus();
+      if (els.trackingLocationMessage) {
+        els.trackingLocationMessage.textContent = `${number(result.imported)} BRs importadas. ${number(result.matched)} encontradas na expectativa e atualizadas. ${number(unmatched)} sem correspondência na expectativa atual.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`;
+      }
+    } catch (error) {
+      console.error('handleTrackingLocationFile', error);
+      setTrackingLocationMessage(`Não foi possível importar: ${friendlyCloudError(error)}`, 'error');
+    } finally {
+      if (els.trackingLocationFileInput) els.trackingLocationFileInput.value = '';
+      setImportBusy(false);
+    }
   }
 
   function normalizeAvulsoRegistry(registry) {
@@ -1153,8 +1343,14 @@
     persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
+    state.trackingLocationRegistry = mergeTrackingLocationRegistries(
+      payload.trackingLocationRegistry || {},
+      state.trackingLocationRegistry || {}
+    );
+    persistTrackingLocationRegistry();
     if (options.applyToRows && state.rows.length) {
       applyManualCepRegistryToRows();
+      applyTrackingLocationRegistryToRows();
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
@@ -1202,6 +1398,11 @@
     persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload?.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
+    state.trackingLocationRegistry = mergeTrackingLocationRegistries(
+      payload?.trackingLocationRegistry || {},
+      state.trackingLocationRegistry || {}
+    );
+    persistTrackingLocationRegistry();
     state.treatmentRegistry = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(rows),
       payload?.treatmentRegistry || {},
@@ -1215,6 +1416,7 @@
     applyHistoryFromCloud(payload?.history);
     ensureRowIds();
     applyManualCepRegistryToRows();
+    applyTrackingLocationRegistryToRows();
     applyDamageRegistryToRows();
     applyAvulsoRegistryToRows();
     applyTreatmentRegistryToRows();
@@ -1233,6 +1435,13 @@
   }
 
   async function saveCloudState() {
+    if (importInProgress) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = null;
+      cloudSavePending = true;
+      setCloudStatus('Nuvem: aguardando a importação terminar antes de salvar.', 'warn');
+      return false;
+    }
     if (cloudSaveInProgress) {
       cloudSavePending = true;
       setCloudStatus('Nuvem: já existe um salvamento em andamento. Aguarde finalizar.', 'warn');
@@ -1245,7 +1454,7 @@
       setCloudStatus('Nuvem: entre com login para salvar.', 'warn');
       return false;
     }
-    if (!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length) {
+    if (!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length && !Object.keys(state.trackingLocationRegistry || {}).length) {
       window.clearTimeout(cloudSaveTimer);
       cloudSaveTimer = null;
       cloudSavePending = false;
@@ -1287,6 +1496,7 @@
         avulsoRegistry: normalizedAvulsoRegistry(),
         treatmentRegistry: normalizedTreatmentRegistry(),
         manualCepRegistry: normalizedManualCepRegistry(),
+        trackingLocationRegistry: normalizedTrackingLocationRegistry(),
         history: normalizedHistory()
       };
 
@@ -1318,10 +1528,10 @@
     } finally {
       cloudSaveInProgress = false;
       const hasEditsAfterSaveStarted = localEditVersion > saveStartedVersion;
-      if ((cloudSavePending || hasEditsAfterSaveStarted) && (state.rows.length || Object.keys(state.avulsoRegistry || {}).length) && currentSession?.access_token && supabaseClient) {
+      if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && (state.rows.length || Object.keys(state.avulsoRegistry || {}).length || Object.keys(state.trackingLocationRegistry || {}).length) && currentSession?.access_token && supabaseClient) {
         cloudSavePending = true;
         window.clearTimeout(cloudSaveTimer);
-        cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
+        if (!importInProgress) cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
       } else {
         clearCloudSavePendingFlag();
       }
@@ -1329,7 +1539,7 @@
   }
 
   function scheduleCloudSave(delay = 900, options = {}) {
-    if ((!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length) || !currentSession?.access_token) return;
+    if ((!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length && !Object.keys(state.trackingLocationRegistry || {}).length) || !currentSession?.access_token) return;
     if (options.markDirty !== false) markCloudDirty();
     else cloudSavePending = true;
     window.clearTimeout(cloudSaveTimer);
@@ -1346,8 +1556,13 @@
       return false;
     }
     if (cloudLoadInProgress) return false;
+    if (hasCloudSavePending()) {
+      if (!options.silent) setCloudStatus('Nuvem: mantive os dados atuais porque há importação ou alterações locais pendentes.', 'warn');
+      return false;
+    }
     cloudLoadInProgress = true;
-    const viewBeforeLoad = activeViewId();
+    const loadStartedVersion = localEditVersion;
+    const loadSessionToken = currentSession.access_token;
     if (!options.silent) setCloudStatus('Nuvem: carregando última importação...', 'warn');
     try {
       const response = await fetch(`${SUPABASE_URL}/rest/v1/${CLOUD_TABLE}?id=eq.${encodeURIComponent(CLOUD_ID)}&select=payload,updated_at`, {
@@ -1355,6 +1570,10 @@
       });
       if (!response.ok) throw new Error(await response.text());
       const data = await response.json();
+      if (importInProgress || localEditVersion !== loadStartedVersion || hasCloudSavePending() || currentSession?.access_token !== loadSessionToken) {
+        if (!options.silent) setCloudStatus('Nuvem: mantive os dados atuais porque houve uma alteração local durante o carregamento.', 'warn');
+        return false;
+      }
       if (!data.length) {
         if (!options.silent) setCloudStatus('Nuvem: nenhuma importação salva ainda.', 'warn');
         return false;
@@ -1362,7 +1581,7 @@
       applyCloudRows(data[0].payload);
       const savedAt = data[0].updated_at || data[0].payload?.savedAt;
       setCloudStatus(`Nuvem: importação carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
-      setView(options.openDashboard ? 'dashboard' : viewBeforeLoad, { persist: false });
+      if (options.openDashboard) setView('dashboard', { persist: false });
       return true;
     } catch (error) {
       setCloudStatus(options.silent ? 'Nuvem: configure a tabela para carregar dados compartilhados.' : 'Nuvem: não foi possível carregar. Confira a tabela do Supabase.', options.silent ? 'warn' : 'error');
@@ -1875,9 +2094,10 @@
       const fallback = type === 'city' ? 'Sem cidade' : 'Sem bairro';
       const mappedValue = mapped[type === 'city' ? 'cidade' : 'bairro'] || '';
       const rawValue = raw(row, type);
+      const trackingValue = state.trackingLocationRegistry?.[trackingLocationKey(value(row, 'tracking'))]?.[type] || '';
       if (state.manualCepRegistry?.[cep] && mappedValue) return mappedValue;
-      if (rawValue && rawValue !== fallback) return rawValue;
-      return mappedValue || rawValue || fallback;
+      if (hasLocationValue(rawValue, fallback)) return rawValue;
+      return trackingValue || mappedValue || rawValue || fallback;
     }
     if (type === 'driver') return driverInfo(row).name;
     if (type === 'driverId') return driverInfo(row).id || 'Sem ID';
@@ -3014,31 +3234,32 @@
     else if (active === 'assigned') renderAssignedMonitor();
     else if (active === 'soc-lh') renderSocLhMonitor();
     else if (active === 'on-hold') renderOnHoldMonitor();
-
-    els.cityTable.innerHTML = Array.from(stats.byCityStatus.entries()).sort((a, b) => b[1] - a[1]).slice(0, 500).map(([key, qty]) => {
-      const [status, city, bairro] = key.split('|');
-      return `<tr class="clickable">
-        <td>${statusPill(status)}</td>
-        <td>${html(city)}</td>
-        <td>${html(bairro)}</td>
-        <td>${number(qty)}</td>
-        <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: status, city, bairro }))}'>Abrir</button></td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="5">Nenhum pacote.</td></tr>';
-
-    els.driverTable.innerHTML = Array.from(stats.byDriver.entries()).sort((a, b) => b[1].total - a[1].total).slice(0, 500).map(([driver, data]) => `
-      <tr class="clickable">
-        <td>${html(driver)}</td>
-        <td>${number(data.Delivered)}</td>
-        <td>${number(data.Delivering)}</td>
-        <td>${number(data.SOC_LH)}</td>
-        <td>${number(data.Received)}</td>
-        <td>${number(data.Assigned)}</td>
-        <td>${number(data.OnHold)}</td>
-        <td>${number(data.total)}</td>
-        <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'all', driver }))}'>Abrir</button></td>
-      </tr>
-    `).join('') || '<tr><td colspan="9">Nenhum driver.</td></tr>';
+    else if (active === 'cities') {
+      els.cityTable.innerHTML = Array.from(stats.byCityStatus.entries()).sort((a, b) => b[1] - a[1]).slice(0, 500).map(([key, qty]) => {
+        const [status, city, bairro] = key.split('|');
+        return `<tr class="clickable">
+          <td>${statusPill(status)}</td>
+          <td>${html(city)}</td>
+          <td>${html(bairro)}</td>
+          <td>${number(qty)}</td>
+          <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: status, city, bairro }))}'>Abrir</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5">Nenhum pacote.</td></tr>';
+    } else if (active === 'drivers') {
+      els.driverTable.innerHTML = Array.from(stats.byDriver.entries()).sort((a, b) => b[1].total - a[1].total).slice(0, 500).map(([driver, data]) => `
+        <tr class="clickable">
+          <td>${html(driver)}</td>
+          <td>${number(data.Delivered)}</td>
+          <td>${number(data.Delivering)}</td>
+          <td>${number(data.SOC_LH)}</td>
+          <td>${number(data.Received)}</td>
+          <td>${number(data.Assigned)}</td>
+          <td>${number(data.OnHold)}</td>
+          <td>${number(data.total)}</td>
+          <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'all', driver }))}'>Abrir</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="9">Nenhum driver.</td></tr>';
+    }
   }
 
   function cepLookup(cep) {
@@ -3553,26 +3774,60 @@
     navigator.clipboard?.writeText(text);
   }
 
-  function renderAll() {
-    const stats = summarize();
-    renderColumnReview();
-    renderGlobalFilters();
-    renderKpis(stats);
-    renderGoals(stats);
+  function renderActiveView(viewId, stats) {
     renderPriority(stats);
-    renderCityRadar(stats);
-    renderOperationMap(stats);
-    renderManager(stats);
-    renderHistory();
-    renderQuality();
-    refreshCepCount();
-    renderManualCepRegistry();
-    renderTables(stats);
-    renderDamageView();
-    renderAvulsoView();
-    renderRouteCalculator();
+    switch (viewId) {
+      case 'dashboard':
+        renderGlobalFilters();
+        renderKpis(stats);
+        renderGoals(stats);
+        renderCityRadar(stats);
+        renderOperationMap(stats);
+        break;
+      case 'columns':
+        renderColumnReview();
+        break;
+      case 'manager':
+        renderManager(stats);
+        break;
+      case 'history':
+        renderHistory();
+        break;
+      case 'quality':
+        renderQuality();
+        break;
+      case 'route':
+        renderRouteCalculator();
+        break;
+      case 'received':
+      case 'assigned':
+      case 'soc-lh':
+      case 'on-hold':
+      case 'cities':
+      case 'drivers':
+        if (viewId === 'cities') {
+          renderManualCepRegistry();
+          renderTrackingLocationStatus();
+        }
+        renderTables(stats);
+        break;
+      case 'damage':
+        renderDamageView();
+        break;
+      case 'avulsos':
+        renderAvulsoView();
+        break;
+      case 'search':
+        renderSearch();
+        break;
+    }
+  }
 
-    if (activeViewId() === 'search') renderSearch();
+  function renderAll(options = {}) {
+    const stats = summarize();
+    state.stats = stats;
+    renderActiveView(options.view || activeViewId(), stats);
+    refreshCepCount();
     els.emptyState.classList.toggle('hidden', stats.total > 0);
     els.lastUpdate.textContent = stats.total ? new Date().toLocaleString('pt-BR') : 'Aguardando importação';
     runWhenIdle(() => {
@@ -3627,7 +3882,12 @@
     [els.saveCloudBtn, els.loadCloudBtn].forEach(button => {
       if (button) button.disabled = isBusy;
     });
+    if (els.trackingLocationImportBtn) els.trackingLocationImportBtn.disabled = isBusy;
+    if (els.trackingLocationFileInput) els.trackingLocationFileInput.disabled = isBusy;
     if (message) setCloudStatus(message, isBusy ? 'warn' : 'ok');
+    if (!isBusy && cloudSavePending && !cloudSaveInProgress && !cloudSaveTimer && currentSession?.access_token && supabaseClient) {
+      cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
+    }
   }
 
   function createImportWorker() {
@@ -3641,9 +3901,7 @@
           importScripts(baseUrl + 'vendor/xlsx.full.min.js');
           libsReady = true;
         }
-        if (needsZip && typeof JSZip === 'undefined') {
-          importScripts('https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js');
-        }
+        if (needsZip && typeof JSZip === 'undefined') importScripts(baseUrl + 'vendor/jszip.min.js');
       }
       function importWorkbookRows(buffer, filename, targetRows) {
         const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
@@ -3668,7 +3926,7 @@
             postProgress('Importando ' + filename + '...');
             if (filename.toLowerCase().endsWith('.zip')) {
               if (typeof JSZip === 'undefined') throw new Error('Biblioteca ZIP não carregou.');
-              const zip = await JSZip.loadAsync(file);
+              const zip = await JSZip.loadAsync(await file.arrayBuffer());
               const entries = Object.values(zip.files).filter(entry => !entry.dir && /\\.(csv|xlsx|xls)$/i.test(entry.name));
               for (const entry of entries) {
                 postProgress('Lendo ' + entry.name + '...');
@@ -3795,14 +4053,15 @@
       setCloudStatus('Importação: sincronizando tratativas salvas...', 'warn');
       await syncProtectedDataFromCloud({ silent: true, applyToRows: false });
       applyManualCepRegistryToRows();
+      applyTrackingLocationRegistryToRows();
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
 
       await nextFrame();
-      renderAll();
+      renderAll({ view: 'dashboard' });
       saveCurrentImport(state.stats);
-      setView('dashboard');
+      setView('dashboard', { skipRender: true });
       setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes carregados. Salvando na nuvem em segundo plano...`, 'ok');
       scheduleCloudSave(1200);
     } catch (error) {
@@ -3819,10 +4078,10 @@
     const filename = clean(file.name);
     if (filename.toLowerCase().endsWith('.zip')) {
       if (typeof JSZip === 'undefined') {
-        alert('A biblioteca ZIP não carregou. Abra com internet ativa ou envie as planilhas sem compactar.');
+        alert('A biblioteca ZIP não carregou. Confira se vendor/jszip.min.js foi publicado junto com o dashboard.');
         return;
       }
-      const zip = await JSZip.loadAsync(file);
+      const zip = await JSZip.loadAsync(await file.arrayBuffer());
       const entries = Object.values(zip.files)
         .filter(entry => !entry.dir && /\.(csv|xlsx|xls)$/i.test(entry.name));
       for (const entry of entries) {
@@ -4321,6 +4580,8 @@
     els.avulsoForm.addEventListener('submit', addAvulsoEntries);
     els.avulsoSearch.addEventListener('input', renderAvulsoView);
     els.manualCepForm?.addEventListener('submit', addManualCepEntry);
+    els.trackingLocationImportBtn?.addEventListener('click', () => els.trackingLocationFileInput?.click());
+    els.trackingLocationFileInput?.addEventListener('change', event => handleTrackingLocationFile(event.target.files?.[0]));
     els.routeDefaultBtn.addEventListener('click', () => {
       const cityGroups = groupedRouteStats(state.rows, row => value(row, 'city'));
       setRouteCities(routeCityDefaults(cityGroups));
@@ -4556,11 +4817,10 @@
     setMonitoringOpen(['received', 'assigned', 'soc-lh', 'on-hold'].includes(nextId));
     if (els.emptyState) els.emptyState.classList.toggle('hidden', (state.stats?.total || 0) > 0);
     if (options.persist !== false) rememberViewId(nextId);
-    if (nextId === 'received') renderReceivedMonitor();
-    if (nextId === 'assigned') renderAssignedMonitor();
-    if (nextId === 'soc-lh') renderSocLhMonitor();
-    if (nextId === 'on-hold') renderOnHoldMonitor();
-    if (nextId === 'manager') refreshManagerSummaryNow();
+    if (!options.skipRender) {
+      const stats = state.stats || (state.stats = summarize());
+      renderActiveView(nextId, stats);
+    }
     refreshIcons();
   }
 
@@ -4609,6 +4869,7 @@
     appStarted = true;
     loadManualCepRegistry();
     loadAvulsoRegistry();
+    loadTrackingLocationRegistry();
     loadHistory();
     installCloudSaveExitGuard();
     try {

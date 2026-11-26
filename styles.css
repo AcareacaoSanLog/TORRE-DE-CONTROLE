@@ -2134,6 +2134,32 @@ select {
   margin-bottom: 14px;
 }
 
+.tracking-location-import .panel-head {
+  align-items: flex-start;
+}
+
+.tracking-location-import .panel-head p {
+  max-width: 760px;
+  margin: 5px 0 0;
+}
+
+.tracking-location-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tracking-location-actions small {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.tracking-location-import > p:last-child {
+  margin: 8px 0 0;
+}
+
 .metric-row,
 .list-row,
 .city-line,
@@ -2197,6 +2223,9 @@ th {
   .route-picker-head { align-items: flex-start; flex-direction: column; }
   .route-selected-head { align-items: flex-start; flex-direction: column; }
   .route-view-toggle { justify-content: flex-start; }
+  .tracking-location-import .panel-head,
+  .tracking-location-actions { align-items: stretch; flex-direction: column; }
+  .tracking-location-actions .text-button { width: 100%; }
 }
 
 /* Paleta espelhada do layout PRO de referência */
