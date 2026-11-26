@@ -22,6 +22,7 @@
   let cloudSaveTimer = null;
   let cloudSaveInProgress = false;
   let cloudSavePending = false;
+  let cloudRetryAttempt = 0;
   let cloudLoadInProgress = false;
   let localEditVersion = 0;
   let lastCloudSavedVersion = 0;
@@ -32,6 +33,7 @@
   let textRepairPerformed = false;
   let managerRefreshTimer = null;
   const ACTIVE_VIEW_KEY = 'txf-plus-active-view-v2';
+  const CLOUD_SAVE_RETRY_DELAYS = [2000, 5000, 12000];
 
   const state = {
     rows: [],
@@ -41,6 +43,8 @@
     currentRows: [],
     currentFilter: null,
     modalVisibleRows: [],
+    modalRenderLimit: 300,
+    modalRenderSignature: '',
     modalFilters: {
       search: '',
       status: '',
@@ -65,6 +69,7 @@
     routeViewMode: 'grid',
     routeSelectionTouched: false,
     importId: '',
+    importedAt: '',
     importFiles: [],
     filters: {
       status: '',
@@ -964,6 +969,7 @@
   function markCloudDirty() {
     localEditVersion += 1;
     cloudSavePending = true;
+    cloudRetryAttempt = 0;
     return localEditVersion;
   }
 
@@ -1053,6 +1059,7 @@
     state.routeCities = [];
     state.routeSelectionTouched = false;
     state.importId = '';
+    state.importedAt = '';
     state.importFiles = [];
     state.filters = { status: '', city: '', driver: '', scope: '' };
     state.receivedMonitor = { city: '', bairro: '', sort: 'desc', search: '' };
@@ -1387,7 +1394,7 @@
     return normalizeManualCepRegistry(Object.assign({}, ...registries.map(registry => registry || {})));
   }
 
-  async function fetchLatestCloudPayload() {
+  async function fetchLatestCloudRecord() {
     if (!currentSession?.access_token || !supabaseClient) return null;
     const { data, error } = await supabaseClient
       .from(CLOUD_TABLE)
@@ -1395,7 +1402,21 @@
       .eq('id', CLOUD_ID)
       .limit(1);
     if (error) throw error;
-    return Array.isArray(data) && data.length ? data[0].payload : null;
+    return Array.isArray(data) && data.length ? data[0] : null;
+  }
+
+  function cloudImportTimestamp(payload) {
+    const timestamp = Date.parse(payload?.importedAt || payload?.savedAt || '');
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+
+  function cloudImportIsNewer(payload, localImportedAt) {
+    const localTimestamp = Date.parse(localImportedAt || '') || 0;
+    return cloudImportTimestamp(payload) > localTimestamp;
+  }
+
+  function cloudRetryDelay(attempt) {
+    return CLOUD_SAVE_RETRY_DELAYS[attempt - 1] || 0;
   }
 
   async function mergeProtectedDataFromPayload(payload, options = {}) {
@@ -1435,15 +1456,18 @@
   }
 
   async function syncProtectedDataFromCloud(options = {}) {
-    if (!currentSession?.access_token || !supabaseClient) return true;
+    if (!currentSession?.access_token || !supabaseClient) {
+      return options.returnPayload ? { ok: false, payload: null, updatedAt: '' } : true;
+    }
     try {
-      const payload = await fetchLatestCloudPayload();
+      const record = await fetchLatestCloudRecord();
+      const payload = record?.payload || null;
       if (payload) await mergeProtectedDataFromPayload(payload, options);
-      return true;
+      return options.returnPayload ? { ok: true, payload, updatedAt: record?.updated_at || '' } : true;
     } catch (error) {
       console.warn('syncProtectedDataFromCloud', error);
       if (!options.silent) setCloudStatus('Nuvem: não foi possível sincronizar tratativas antes de salvar.', 'error');
-      return false;
+      return options.returnPayload ? { ok: false, payload: null } : false;
     }
   }
 
@@ -1486,6 +1510,7 @@
     );
     state.importFiles = Array.isArray(payload?.files) ? payload.files : ['importação salva na nuvem'];
     state.importId = `cloud-${payload?.savedAt || Date.now()}`;
+    state.importedAt = payload?.importedAt || payload?.savedAt || '';
     state.routeCities = [];
     state.routeCity = '';
     state.routeSelectionTouched = false;
@@ -1548,24 +1573,53 @@
     cloudSaveInProgress = true;
     cloudSavePending = false;
     const saveStartedVersion = localEditVersion;
+    let expectedImportId = state.importId;
+    let retryFailure = false;
 
     try {
       if (!state.rows.length) {
-        const latestPayload = await fetchLatestCloudPayload();
-        if (latestPayload) await applyCloudRows(latestPayload);
+        const latestRecord = await fetchLatestCloudRecord();
+        if (importInProgress) {
+          cloudSavePending = true;
+          return false;
+        }
+        if (latestRecord?.payload) {
+          await applyCloudRows(latestRecord.payload);
+          expectedImportId = state.importId;
+        }
       }
       captureTreatmentRegistryFromRows();
       setCloudStatus('Nuvem: sincronizando tratativas antes de salvar...', 'warn');
-      const canProtectSave = await syncProtectedDataFromCloud({ silent: true, applyToRows: false });
-      if (!canProtectSave) {
+      const syncResult = await syncProtectedDataFromCloud({ silent: true, applyToRows: false, returnPayload: true });
+      if (!syncResult.ok) {
+        retryFailure = true;
         cloudSavePending = true;
         setCloudStatus('Nuvem: salvamento cancelado para evitar perda de tratativas. Tente novamente.', 'error');
         return false;
       }
 
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: importação alterada durante a sincronização. A nova base será salva em seguida.', 'warn');
+        return false;
+      }
+
+      if (syncResult.payload && cloudImportIsNewer(syncResult.payload, state.importedAt)) {
+        await applyCloudRows(syncResult.payload);
+        expectedImportId = state.importId;
+        setCloudStatus('Nuvem: encontrei uma importação mais recente e carreguei essa base antes de salvar.', 'warn');
+      }
+
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: importação alterada durante a sincronização. A nova base será salva em seguida.', 'warn');
+        return false;
+      }
+
       const payload = {
-        version: 2,
+        version: 3,
         savedAt: new Date().toISOString(),
+        importedAt: state.importedAt || new Date().toISOString(),
         files: state.importFiles.slice(),
         rows: normalizedCloudRows(),
         damageRegistry: normalizedDamageRegistry(),
@@ -1577,16 +1631,37 @@
       };
 
       setCloudStatus('Nuvem: salvando última importação...', 'warn');
-      const { error } = await supabaseClient
-        .from(CLOUD_TABLE)
-        .upsert(
-          { id: CLOUD_ID, payload, updated_at: payload.savedAt },
-          { onConflict: 'id' }
-        )
+      const stateUpdate = { payload, updated_at: payload.savedAt };
+      let saveRequest = supabaseClient.from(CLOUD_TABLE);
+      if (syncResult.updatedAt) {
+        saveRequest = saveRequest
+          .update(stateUpdate)
+          .eq('id', CLOUD_ID)
+          .eq('updated_at', syncResult.updatedAt);
+      } else {
+        saveRequest = saveRequest.insert({ id: CLOUD_ID, ...stateUpdate });
+      }
+      const { data: savedRecord, error } = await saveRequest
         .select('id,updated_at')
-        .single();
+        .maybeSingle();
 
       if (error) throw error;
+      if (!savedRecord) {
+        const latestRecord = await fetchLatestCloudRecord();
+        if (importInProgress) {
+          cloudSavePending = true;
+          return false;
+        }
+        if (latestRecord?.payload && cloudImportIsNewer(latestRecord.payload, state.importedAt)) {
+          await applyCloudRows(latestRecord.payload);
+        }
+        retryFailure = true;
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: outra alteração foi salva antes desta. Atualizei a base e vou sincronizar novamente.', 'warn');
+        return false;
+      }
+      cloudRetryAttempt = 0;
+      state.importedAt = payload.importedAt;
       lastCloudSavedVersion = Math.max(lastCloudSavedVersion, saveStartedVersion);
       if (localEditVersion > saveStartedVersion) {
         cloudSavePending = true;
@@ -1596,6 +1671,7 @@
       }
       return true;
     } catch (error) {
+      retryFailure = true;
       cloudSavePending = true;
       const details = friendlyCloudError(error);
       setCloudStatus(`Nuvem: erro ao salvar: ${details}. Dados ainda não foram confirmados na nuvem.`, 'error');
@@ -1603,11 +1679,19 @@
       return false;
     } finally {
       cloudSaveInProgress = false;
+      if (retryFailure) cloudRetryAttempt += 1;
       const hasEditsAfterSaveStarted = localEditVersion > saveStartedVersion;
       if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && (state.rows.length || Object.keys(state.avulsoRegistry || {}).length || Object.keys(state.trackingLocationRegistry || {}).length) && currentSession?.access_token && supabaseClient) {
         cloudSavePending = true;
         window.clearTimeout(cloudSaveTimer);
-        if (!importInProgress) cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
+        if (!importInProgress) {
+          const retryDelay = retryFailure ? cloudRetryDelay(cloudRetryAttempt) : 900;
+          if (retryDelay) {
+            cloudSaveTimer = window.setTimeout(() => saveCloudState(), retryDelay);
+          } else {
+            setCloudStatus('Nuvem: salvamento automático pausado após 4 falhas. Clique em salvar na nuvem para tentar novamente.', 'error');
+          }
+        }
       } else {
         clearCloudSavePendingFlag();
       }
@@ -2714,11 +2798,11 @@
     const onHoldGroups = managerOnHoldDriverGroups(rows);
 
     const assignedText = assignedGroups.length
-      ? assignedGroups.map((item, index) => `${index + 1}. ${item.city} / ${item.bairro} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
+      ? assignedGroups.map((item, index) => `${index + 1}. ${item.label} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
       : 'Sem BR em Hub Atribuído no momento.';
 
     const deliveringText = deliveringGroups.length
-      ? deliveringGroups.map((item, index) => `${index + 1}. ${item.city} / ${item.bairro} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
+      ? deliveringGroups.map((item, index) => `${index + 1}. ${item.label} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
       : 'Sem BR em Delivering no momento.';
 
     const onHoldText = onHoldGroups.length
@@ -2738,10 +2822,10 @@
       `🚚 Delivering: ${number(snapshot.delivering)} ${plural(snapshot.delivering, 'BR', 'BRs')}`,
       `⛔ OnHold: ${number(snapshot.hold)} ${plural(snapshot.hold, 'BR', 'BRs')}`,
       '',
-      '🧭 HUB ATRIBUÍDO — CIDADE/BAIRRO E QTD',
+      '🧭 HUB ATRIBUÍDO — CIDADE/LOCALIDADE E QTD',
       assignedText,
       '',
-      '🚚 DELIVERING — CIDADE/BAIRRO E QTD',
+      '🚚 DELIVERING — CIDADE/LOCALIDADE E QTD',
       deliveringText,
       '',
       '⛔ ONHOLD — POR ENTREGADOR',
@@ -2766,30 +2850,62 @@
       .sort((a, b) => b.qty - a.qty || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'));
   }
 
-  function managerAssignedGroups(rows) {
+  function normalizeManagerGroupValue(value) {
+    return removeAccents(clean(value)).toLocaleLowerCase('pt-BR').replace(/\s+/g, ' ').trim();
+  }
+
+  function managerNeighborhoodException(cityKey, bairroKey) {
+    if (cityKey === 'teixeira de freitas') return '';
+    if (cityKey === 'caravelas') {
+      if (bairroKey.includes('rancho alegre')) return 'Rancho Alegre';
+      if (bairroKey.includes('juerana')) return 'Juerana';
+      if (bairroKey.includes('taquari')) return 'Taquari';
+      if (bairroKey.includes('barcelona')) return 'Santo Antônio / Barcelona';
+    }
+    if (cityKey === 'medeiros neto') {
+      if (bairroKey.includes('nova lidice')) return 'Nova Lídice';
+      if (bairroKey.includes('juracitaba')) return 'Juracitaba';
+    }
+    if (cityKey === 'alcobaca') {
+      if (bairroKey.includes('canta galo')) return 'Canta Galo';
+      if (bairroKey.includes('sao jose')) return 'São José';
+    }
+    if (cityKey === 'nova vicosa') {
+      if (bairroKey.includes('argolo')) return 'Argolo';
+      if (bairroKey.includes('helvecia')) return 'Helvécia';
+    }
+    if (cityKey === 'prado' && bairroKey.includes('guarani')) return 'Guarani';
+    return '';
+  }
+
+  function managerCityNeighborhoodGroups(rows, matches) {
     const groups = new Map();
-    rows.filter(row => isAssigned(statusOf(row))).forEach(row => {
-      const city = value(row, 'city');
-      const bairro = value(row, 'bairro');
-      const key = groupKey([city, bairro]);
-      if (!groups.has(key)) groups.set(key, { city, bairro, qty: 0 });
+    rows.filter(matches).forEach(row => {
+      const city = clean(value(row, 'city')) || 'Sem cidade';
+      const bairro = clean(value(row, 'bairro')) || 'Sem bairro';
+      const cityKey = normalizeManagerGroupValue(city);
+      const bairroKey = normalizeManagerGroupValue(bairro);
+      const exception = managerNeighborhoodException(cityKey, bairroKey);
+      const keepNeighborhood = cityKey === 'teixeira de freitas' || Boolean(exception);
+      const label = keepNeighborhood
+        ? `${city} / ${exception || bairro}`
+        : city;
+      const key = keepNeighborhood
+        ? `${cityKey}|detail|${cityKey === 'teixeira de freitas' ? bairroKey : normalizeManagerGroupValue(exception)}`
+        : `${cityKey}|city`;
+      if (!groups.has(key)) groups.set(key, { label, qty: 0, cityKey });
       groups.get(key).qty += 1;
     });
     return Array.from(groups.values())
-      .sort((a, b) => b.qty - a.qty || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'));
+      .sort((a, b) => b.qty - a.qty || a.cityKey.localeCompare(b.cityKey, 'pt-BR') || a.label.localeCompare(b.label, 'pt-BR'));
+  }
+
+  function managerAssignedGroups(rows) {
+    return managerCityNeighborhoodGroups(rows, row => isAssigned(statusOf(row)));
   }
 
   function managerDeliveringGroups(rows) {
-    const groups = new Map();
-    rows.filter(row => statusOf(row) === 'Delivering').forEach(row => {
-      const city = value(row, 'city');
-      const bairro = value(row, 'bairro');
-      const key = groupKey([city, bairro]);
-      if (!groups.has(key)) groups.set(key, { city, bairro, qty: 0 });
-      groups.get(key).qty += 1;
-    });
-    return Array.from(groups.values())
-      .sort((a, b) => b.qty - a.qty || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'));
+    return managerCityNeighborhoodGroups(rows, row => statusOf(row) === 'Delivering');
   }
 
   function managerOnHoldDriverGroups(rows) {
@@ -3961,7 +4077,7 @@
     if (els.trackingLocationImportBtn) els.trackingLocationImportBtn.disabled = isBusy;
     if (els.trackingLocationFileInput) els.trackingLocationFileInput.disabled = isBusy;
     if (message) setCloudStatus(message, isBusy ? 'warn' : 'ok');
-    if (!isBusy && cloudSavePending && !cloudSaveInProgress && !cloudSaveTimer && currentSession?.access_token && supabaseClient) {
+    if (!isBusy && cloudSavePending && !cloudSaveInProgress && !cloudSaveTimer && cloudRetryAttempt < CLOUD_SAVE_RETRY_DELAYS.length && currentSession?.access_token && supabaseClient) {
       cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
     }
   }
@@ -4117,6 +4233,7 @@
 
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      state.importedAt = new Date().toISOString();
       state.importFiles = selectedFiles.map(file => file.name);
       state.routeCities = [];
       state.routeCity = '';
@@ -4201,6 +4318,8 @@
       driver: '',
       sort: 'default'
     };
+    state.modalRenderLimit = 300;
+    state.modalRenderSignature = '';
     if (els.modalSearch) els.modalSearch.value = '';
     if (els.modalStatusFilter) els.modalStatusFilter.value = '';
     if (els.modalCityFilter) els.modalCityFilter.value = '';
@@ -4262,16 +4381,18 @@
   }
 
   function renderModalRows() {
-    applyAvulsoRegistryToRows();
-    applyTreatmentRegistryToRows();
     renderModalHeader();
+    const filterSignature = JSON.stringify(state.modalFilters || {});
+    if (state.modalRenderSignature !== filterSignature) {
+      state.modalRenderSignature = filterSignature;
+      state.modalRenderLimit = 300;
+    }
     const filteredRows = filteredModalRows();
     state.modalVisibleRows = filteredRows;
-    els.modalSubtitle.textContent = `${number(filteredRows.length)} de ${number(state.currentRows.length)} pacotes encontrados`;
-    const rows = filteredRows.slice(0, 1500);
+    const rows = filteredRows.slice(0, state.modalRenderLimit);
     const actionable = isReceivedActionModal();
     const damageDetail = isDamageDetailModal();
-    els.modalRows.innerHTML = rows.map(row => {
+    const renderedRows = rows.map(row => {
       if (actionable) return renderReceivedActionRow(row);
       if (damageDetail) return renderDamageDetailRow(row);
       return `
@@ -4285,7 +4406,15 @@
         <td>${html(value(row, 'driver'))}</td>
       </tr>
     `;
-    }).join('') || `<tr><td colspan="${actionable || damageDetail ? 8 : 7}">Nada encontrado com os filtros atuais.</td></tr>`;
+    }).join('');
+    const remaining = filteredRows.length - rows.length;
+    els.modalSubtitle.textContent = `${number(filteredRows.length)} de ${number(state.currentRows.length)} pacotes encontrados${remaining > 0 ? `; mostrando ${number(rows.length)}` : ''}`;
+    const colspan = actionable || damageDetail ? 8 : 7;
+    const moreRow = remaining > 0
+      ? `<tr><td colspan="${colspan}" class="modal-more-row"><button class="mini-button" type="button" data-modal-more>Carregar mais ${number(Math.min(300, remaining))} pacotes (${number(remaining)} restantes)</button></td></tr>`
+      : '';
+    els.modalRows.innerHTML = renderedRows || `<tr><td colspan="${colspan}">Nada encontrado com os filtros atuais.</td></tr>`;
+    if (moreRow) els.modalRows.insertAdjacentHTML('beforeend', moreRow);
   }
 
   function renderModalHeader() {
@@ -4779,6 +4908,11 @@
       state.modalFilters.search = els.modalSearch.value;
       debouncedModalSearch();
     });
+    els.modalRows.addEventListener('click', event => {
+      if (!event.target.closest('[data-modal-more]')) return;
+      state.modalRenderLimit += 300;
+      renderModalRows();
+    });
     els.modalStatusFilter.addEventListener('change', () => {
       state.modalFilters.status = els.modalStatusFilter.value;
       renderModalFilterOptions();
@@ -4820,7 +4954,10 @@
     });
     els.copyActionPlanBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.actionPlanText || 'Importe os arquivos para gerar o plano de ação.'));
     els.downloadPendingBtn.addEventListener('click', downloadPending);
-    els.saveCloudBtn.addEventListener('click', () => saveCloudState());
+    els.saveCloudBtn.addEventListener('click', () => {
+      cloudRetryAttempt = 0;
+      saveCloudState();
+    });
     els.loadCloudBtn.addEventListener('click', () => loadCloudState());
     els.exportVisibleBtn.addEventListener('click', exportVisibleRows);
     els.exportIssuesBtn.addEventListener('click', exportIssues);
