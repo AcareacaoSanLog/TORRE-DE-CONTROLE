@@ -636,13 +636,13 @@
       const trackingColumn = findLocationColumn(headers, ['BR', 'shipment_id', 'shipment id', 'tracking', 'tracking_code', 'sls tracking', 'rastreio']);
       const cityColumn = findLocationColumn(headers, ['buyer_address_city_name', 'cidade', 'city']);
       const bairroColumn = findLocationColumn(headers, ['neighborhood', 'bairro', 'district']);
-      if (!trackingColumn || !cityColumn || !bairroColumn) return;
+      if (!trackingColumn || !cityColumn) return;
       supportedGroups += 1;
 
       groupRows.forEach(row => {
         const tracking = trackingLocationKey(row[trackingColumn]);
         const city = clean(row[cityColumn]);
-        const bairro = clean(row[bairroColumn]);
+        const bairro = bairroColumn ? clean(row[bairroColumn]) : '';
         if (!tracking || (!city && !bairro)) return;
         const current = incoming[tracking];
         incoming[tracking] = {
@@ -656,7 +656,7 @@
     });
 
     if (!supportedGroups) {
-      throw new Error('Colunas necessárias não encontradas. A planilha precisa ter BR ou shipment_id, buyer_address_city_name e neighborhood.');
+      throw new Error('Colunas necessárias não encontradas. A planilha precisa ter BR ou shipment_id e buyer_address_city_name; neighborhood é opcional.');
     }
     const importedTrackings = Object.keys(incoming);
     if (!importedTrackings.length) throw new Error('Nenhuma linha com BR e cidade ou bairro preenchidos foi encontrada.');
@@ -679,12 +679,16 @@
         rows = await importFilesWithWorker([file]);
       } catch (workerError) {
         if (typeof XLSX === 'undefined') throw workerError;
+        setCloudStatus('Rastreio cidades: modo rápido não concluiu; tentando modo compatível...', 'warn');
         rows = [];
         await importExpectationFile(file, rows);
       }
+      setCloudStatus(`Rastreio cidades: ${number(rows.length)} linhas lidas. Atualizando o mapa...`, 'warn');
       const result = await importTrackingLocations(rows, file.name);
       renderAll();
       const unmatched = result.imported - result.matched;
+      const completionMessage = `Rastreio cidades concluído: ${number(result.imported)} BRs importadas; ${number(result.matched)} encontradas na expectativa.`;
+      setCloudStatus(completionMessage, 'ok');
       setTrackingLocationMessage(
         `${number(result.imported)} BRs importadas. ${number(result.matched)} encontradas na expectativa e atualizadas. ${number(unmatched)} sem correspondência na expectativa atual.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`,
         'ok'
@@ -697,7 +701,9 @@
       }
     } catch (error) {
       console.error('handleTrackingLocationFile', error);
-      setTrackingLocationMessage(`Não foi possível importar: ${friendlyCloudError(error)}`, 'error');
+      const details = friendlyCloudError(error);
+      setCloudStatus(`Rastreio cidades: falha na importação (${details}).`, 'error');
+      setTrackingLocationMessage(`Não foi possível importar: ${details}`, 'error');
     } finally {
       if (els.trackingLocationFileInput) els.trackingLocationFileInput.value = '';
       setImportBusy(false);
@@ -2874,6 +2880,7 @@
       if (bairroKey.includes('argolo')) return 'Argolo';
       if (bairroKey.includes('helvecia')) return 'Helvécia';
     }
+    if (cityKey === 'mucuri' && bairroKey.includes('itabata')) return 'Itabatã';
     if (cityKey === 'prado' && bairroKey.includes('guarani')) return 'Guarani';
     return '';
   }
