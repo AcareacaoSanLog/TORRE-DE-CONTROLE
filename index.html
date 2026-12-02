@@ -586,10 +586,10 @@
           <div class="panel-head">
             <div>
               <h3>Adicionar rastreio por BR</h3>
-              <p class="muted">Importe CSV, Excel (XLS/XLSX) ou ZIP. São usadas as colunas shipment_id (ou BR) e buyer_address_city_name; neighborhood é opcional. Cidade e bairro já preenchidos na expectativa são preservados.</p>
+              <p class="muted">CSV, Excel ou ZIP com shipment_id (ou BR) e buyer_address_city_name; neighborhood é opcional. Cada arquivo substitui o mapa da expectativa atual. BRs de fora da expectativa são ignoradas.</p>
             </div>
             <div class="tracking-location-actions">
-              <small id="trackingLocationCount">0 BRs no mapa</small>
+              <small id="trackingLocationCount">0 BRs no mapa desta expectativa</small>
             </div>
           </div>
           <p class="muted" id="trackingLocationMessage" aria-live="polite">Importe a planilha auxiliar para preencher cidade e bairro pela BR.</p>
@@ -719,6 +719,6 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
   <script src="driver-db.js"></script>
-  <script src="app.js?v=manager-mucuri-district-20261127"></script>
+  <script src="app.js?v=mapa-por-expectativa-20261201"></script>
 </body>
 </html>
