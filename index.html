@@ -586,7 +586,7 @@
           <div class="panel-head">
             <div>
               <h3>Adicionar rastreio por BR</h3>
-              <p class="muted">CSV, Excel ou ZIP com shipment_id (ou BR) e buyer_address_city_name; neighborhood é opcional. Cada arquivo substitui o mapa da expectativa atual. BRs de fora da expectativa são ignoradas.</p>
+              <p class="muted">CSV, Excel ou ZIP com shipment_id (ou BR) e buyer_address_city_name; neighborhood é opcional. O mapa é reutilizado nas atualizações da expectativa do mesmo dia. Um novo arquivo de rastreio substitui o mapa do dia.</p>
             </div>
             <div class="tracking-location-actions">
               <small id="trackingLocationCount">0 BRs no mapa desta expectativa</small>
@@ -719,6 +719,6 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
   <script src="driver-db.js"></script>
-  <script src="app.js?v=mapa-por-expectativa-20261201"></script>
+  <script src="app.js?v=mapa-diario-20261202"></script>
 </body>
 </html>

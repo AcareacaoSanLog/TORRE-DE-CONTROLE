@@ -533,8 +533,8 @@
     return trackingLocationLoadPromise;
   }
 
-  async function persistTrackingLocationRegistry() {
-    cachedTrackingMap = { scope: state.importedAt, revision: state.trackingMapUpdatedAt, registry: state.trackingLocationRegistry };
+  async function persistTrackingLocationRegistry(registry) {
+    cachedTrackingMap = { scope: state.importedAt, revision: state.trackingMapUpdatedAt, registry };
     try {
       await writeTrackingLocationRegistryToDb(cachedTrackingMap);
       removeLegacyTrackingLocationRegistry();
@@ -561,18 +561,49 @@
     state.trackingMapUpdatedAt = '';
   }
 
+  const trackingDayFormatter = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+
+  function trackingDay(timestamp) {
+    const ms = Date.parse(timestamp || '');
+    return Number.isFinite(ms) ? trackingDayFormatter.format(ms) : '';
+  }
+
+  function currentDayMap() {
+    const day = trackingDay(state.importedAt);
+    return day && cachedTrackingMap && trackingDay(cachedTrackingMap.scope) === day ? cachedTrackingMap : null;
+  }
+
+  function reapplyDayMap() {
+    const map = currentDayMap();
+    if (!map) return resetTrackingMap();
+    state.trackingMapUpdatedAt = map.revision;
+    state.trackingLocationRegistry = expectationMapEntries(map.registry);
+  }
+
   async function restoreTrackingMap(payload) {
     const scope = payload.importedAt || payload.savedAt;
-    if (!scope || scope !== state.importedAt) return;
-    let revision = payload.trackingMapUpdatedAt || scope;
-    let registry = payload.trackingLocationRegistry || {};
-    if (cachedTrackingMap?.scope === scope && cachedTrackingMap.revision > revision) {
-      ({ revision, registry } = cachedTrackingMap);
-    }
+    const day = trackingDay(scope);
+    if (!day || day !== trackingDay(state.importedAt) || (payload.trackingMapDay && payload.trackingMapDay !== day)) return;
+    const revision = payload.trackingMapUpdatedAt || scope;
     if (state.trackingMapUpdatedAt >= revision) return;
-    state.trackingLocationRegistry = normalizeTrackingLocationRegistry(expectationMapEntries(registry));
+    let registry = payload.trackingLocationRegistry || {};
+    if (!payload.trackingMapDay && !payload.trackingMapUpdatedAt) {
+      // O mapa histórico não tinha escopo: migre só as BRs presentes na expectativa de origem.
+      if (state.trackingMapUpdatedAt) return;
+      const scoped = Object.create(null);
+      for (const row of payload.rows || []) {
+        const key = trackingLocationKey(row.tracking);
+        if (key && Object.hasOwn(registry, key)) scoped[key] = registry[key];
+      }
+      registry = scoped;
+    }
+    if (!Object.keys(registry).length) return;
+    registry = normalizeTrackingLocationRegistry(registry);
+    state.trackingLocationRegistry = expectationMapEntries(registry);
     state.trackingMapUpdatedAt = revision;
-    await persistTrackingLocationRegistry();
+    await persistTrackingLocationRegistry(registry);
   }
 
   function hasLocationValue(value, fallback) {
@@ -601,8 +632,9 @@
       els.trackingLocationCount.textContent = `${number(mapCount)} BRs no mapa desta expectativa`;
     }
     if (els.trackingLocationMessage && !els.trackingLocationMessage.dataset.customMessage) {
-      els.trackingLocationMessage.textContent = mapCount ? 'Mapa vinculado à expectativa atual.'
-        : state.rows.length ? 'Esta expectativa ainda não tem um mapa de rastreio.' : 'Importe a expectativa do dia primeiro.';
+      els.trackingLocationMessage.textContent = state.trackingMapUpdatedAt
+        ? (mapCount ? 'Mapa do dia aplicado à expectativa atual.' : 'Nenhuma BR desta expectativa corresponde ao mapa do dia.')
+        : state.rows.length ? 'Ainda não há mapa de rastreio para este dia.' : 'Importe a expectativa do dia primeiro.';
     }
   }
 
@@ -652,12 +684,13 @@
     const next = expectationMapEntries(incoming);
     const matchedKeys = Object.keys(next);
     if (!matchedKeys.length) throw new Error('Nenhuma BR pertence à expectativa atual. O mapa anterior foi mantido.');
-    for (const key of matchedKeys) {
-      if (!next[key].bairro) next[key].bairro = state.trackingLocationRegistry[key]?.bairro || '';
+    const previous = currentDayMap()?.registry || state.trackingLocationRegistry;
+    for (const key of importedTrackings) {
+      if (!incoming[key].bairro) incoming[key].bairro = previous[key]?.bairro || '';
     }
     state.trackingLocationRegistry = next;
     state.trackingMapUpdatedAt = updatedAt;
-    await persistTrackingLocationRegistry();
+    await persistTrackingLocationRegistry(incoming);
     return { filename, validRows, imported: importedTrackings.length, matched: matchedKeys.length, ignoredGroups: groups.size - supportedGroups };
   }
 
@@ -687,7 +720,7 @@
       const completionMessage = `Rastreio cidades concluído: ${number(result.matched)} BRs no mapa desta expectativa.`;
       setCloudStatus(completionMessage, 'ok');
       setTrackingLocationMessage(
-        `${number(result.matched)} BRs no mapa atual. ${number(unmatched)} BRs do arquivo fora da expectativa foram ignoradas.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`,
+        `${number(result.matched)} BRs na expectativa atual. ${number(unmatched)} BRs do mapa disponíveis para as próximas atualizações do dia.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`,
         'ok'
       );
       scheduleCloudSave(900);
@@ -1546,8 +1579,8 @@
     state.manualCepRegistry = mergeManualCepRegistries(payload?.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
     const scope = payload?.importedAt || payload?.savedAt || '';
-    if (scope !== state.importedAt) resetTrackingMap();
     state.importedAt = scope;
+    reapplyDayMap();
     await restoreTrackingMap(payload);
     state.treatmentRegistry = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(rows),
@@ -1671,7 +1704,8 @@
         avulsoRegistry: normalizedAvulsoRegistry(),
         treatmentRegistry: normalizedTreatmentRegistry(),
         manualCepRegistry: normalizedManualCepRegistry(),
-        trackingLocationRegistry: state.trackingLocationRegistry,
+        trackingLocationRegistry: currentDayMap()?.registry || {},
+        trackingMapDay: trackingDay(state.importedAt),
         trackingMapUpdatedAt: state.trackingMapUpdatedAt,
         history: normalizedHistory()
       };
@@ -4286,9 +4320,6 @@
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       state.importedAt = new Date().toISOString();
-      resetTrackingMap();
-      state.trackingMapUpdatedAt = state.importedAt;
-      await persistTrackingLocationRegistry();
       state.importFiles = selectedFiles.map(file => file.name);
       state.routeCities = [];
       state.routeCity = '';
@@ -4298,6 +4329,7 @@
       state.headers = detectHeaders(allRows);
       state.detectedColumns = detectColumns(allRows);
       state.columns = { ...state.detectedColumns };
+      reapplyDayMap();
       setCloudStatus('Importação: sincronizando tratativas salvas...', 'warn');
       await syncProtectedDataFromCloud({ silent: true, applyToRows: false });
       applyManualCepRegistryToRows();
@@ -5025,6 +5057,7 @@
       els.columnMapper.querySelectorAll('select').forEach(select => {
         state.columns[select.dataset.columnType] = select.value;
       });
+      reapplyDayMap();
       setCloudStatus('Colunas: aplicando ajustes...', 'warn');
       await nextFrame();
       renderAll();
@@ -5036,6 +5069,7 @@
     els.resetColumnsBtn.addEventListener('click', () => {
       state.detectedColumns = detectColumns(state.rows);
       state.columns = { ...state.detectedColumns };
+      reapplyDayMap();
       renderAll();
     });
     els.globalStatusFilter.addEventListener('change', event => {
