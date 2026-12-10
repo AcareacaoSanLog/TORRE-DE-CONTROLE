@@ -166,6 +166,7 @@
     damageTable: document.getElementById('damageTable'),
     avulsoForm: document.getElementById('avulsoForm'),
     removeAvulsosBtn: document.getElementById('removeAvulsosBtn'),
+    removeAllAvulsosBtn: document.getElementById('removeAllAvulsosBtn'),
     avulsoTracking: document.getElementById('avulsoTracking'),
     avulsoBulkTrackings: document.getElementById('avulsoBulkTrackings'),
     avulsoCepPreview: document.getElementById('avulsoCepPreview'),
@@ -3880,6 +3881,25 @@
     }
     const alvo = selected.size === 1 ? `da BR ${[...selected][0]}` : `de ${number(selected.size)} BRs`;
     if (!window.confirm(`Remover a marca de avulso ${alvo}? Os pacotes permanecem na expectativa.`)) return;
+    unmarkAvulsos(selected);
+    if (fromForm) {
+      els.avulsoForm.reset();
+      updateAvulsoPreview();
+    }
+    const ignored = requested.size - selected.size;
+    setAvulsoMessage(`Marca de avulso removida ${alvo}.${ignored ? ` Sem cadastro ativo: ${number(ignored)}.` : ''}`);
+  }
+
+  function removeAllAvulsos() {
+    const active = new Set(Object.keys(state.avulsoRegistry).filter(key => !state.avulsoRegistry[key].deleted));
+    if (!active.size) return;
+    const count = `${number(active.size)} ${plural(active.size, 'BR', 'BRs')}`;
+    if (!window.confirm(`Remover a marca de avulso de todos os cadastros (${count}), inclusive os que não aparecem na lista atual? A expectativa, os status, as avarias e as tratativas serão mantidos.`)) return;
+    unmarkAvulsos(active);
+    setAvulsoMessage(`Marca de avulso removida de ${count}. A expectativa foi mantida.`);
+  }
+
+  function unmarkAvulsos(selected) {
     const now = Date.now();
     for (const key of selected) {
       const item = state.avulsoRegistry[key];
@@ -3892,18 +3912,13 @@
       delete row.__txfAvulsoCreatedAt;
     });
     persistAvulsoRegistry();
-    if (fromForm) {
-      els.avulsoForm.reset();
-      updateAvulsoPreview();
-    }
     renderAll();
     scheduleCloudSave(350);
-    const ignored = requested.size - selected.size;
-    setAvulsoMessage(`Marca de avulso removida ${alvo}.${ignored ? ` Sem cadastro ativo: ${number(ignored)}.` : ''}`);
   }
 
   function renderAvulsoView() {
     const entries = avulsoEntries();
+    els.removeAllAvulsosBtn.disabled = !Object.values(state.avulsoRegistry).some(item => !item.deleted);
     const search = low(els.avulsoSearch?.value || '');
     const visible = search ? entries.filter(item => low([
       item.tracking, item.cep, item.city, item.bairro, item.status
@@ -5004,6 +5019,7 @@
     els.avulsoTracking.addEventListener('input', debouncedAvulsoPreview);
     els.avulsoForm.addEventListener('submit', addAvulsoEntries);
     els.removeAvulsosBtn.addEventListener('click', () => removeAvulsoEntries(parseAvulsoTrackings(), true));
+    els.removeAllAvulsosBtn.addEventListener('click', removeAllAvulsos);
     els.avulsoSearch.addEventListener('input', renderAvulsoView);
     els.manualCepForm?.addEventListener('submit', addManualCepEntry);
     els.trackingLocationImportBtn?.addEventListener('click', () => els.trackingLocationFileInput?.click());

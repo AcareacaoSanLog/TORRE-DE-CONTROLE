@@ -6,7 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' https://ionlbxgwaqyracpztoiv.supabase.co wss://ionlbxgwaqyracpztoiv.supabase.co; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>TORRE DE CONTROLE TXF</title>
-  <link rel="stylesheet" href="styles.css?v=avulsos-remover-20261210">
+  <link rel="stylesheet" href="styles.css?v=avulsos-limpar-todos-20261210">
 </head>
 <body class="auth-locked auth-checking">
   <section class="auth-screen" id="authScreen">
@@ -563,9 +563,9 @@
           </section>
 
           <section class="panel">
-            <div class="panel-head">
-              <h3>📋 BRs avulsas cadastradas</h3>
-              <small id="avulsoCount">0 cadastradas</small>
+            <div class="panel-head avulso-list-head">
+              <div><h3>📋 BRs avulsas cadastradas</h3><small id="avulsoCount">0 cadastradas</small></div>
+              <button class="text-button danger" id="removeAllAvulsosBtn" type="button" disabled><i data-lucide="list-minus"></i>Remover todos os avulsos</button>
             </div>
             <label class="avulso-search">
               <span>Buscar BR</span>
@@ -713,6 +713,6 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="app.js?v=avulsos-remover-20261210"></script>
+  <script src="app.js?v=avulsos-limpar-todos-20261210"></script>
 </body>
 </html>

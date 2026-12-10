@@ -1287,6 +1287,11 @@ body.auth-checking .auth-card {
 
 .avulso-actions svg { width: 16px; height: 16px; flex: none; }
 
+.avulso-list-head { flex-wrap: wrap; }
+.avulso-list-head button { display: inline-flex; align-items: center; gap: 6px; }
+.avulso-list-head button svg { width: 16px; height: 16px; }
+.avulso-list-head button:disabled { opacity: .5; cursor: not-allowed; }
+
 .damage-stats {
   grid-template-columns: repeat(3, minmax(130px, 1fr));
   margin-bottom: 12px;
