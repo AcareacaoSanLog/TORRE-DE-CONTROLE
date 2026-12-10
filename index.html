@@ -3,20 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' https://ionlbxgwaqyracpztoiv.supabase.co wss://ionlbxgwaqyracpztoiv.supabase.co; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>TORRE DE CONTROLE TXF</title>
-  <script>
-    (function () {
-      try {
-        var hasSession = Object.keys(localStorage).some(function (key) {
-          if (!/^sb-.+-auth-token$/.test(key)) return false;
-          var session = JSON.parse(localStorage.getItem(key) || '{}');
-          return Boolean(session && session.access_token);
-        });
-        if (hasSession) document.documentElement.classList.add('has-auth-session');
-      } catch (error) {}
-    }());
-  </script>
-  <link rel="stylesheet" href="styles.css?v=tracking-location-import-20261126">
+  <link rel="stylesheet" href="styles.css?v=avulsos-remover-20261210">
 </head>
 <body class="auth-locked auth-checking">
   <section class="auth-screen" id="authScreen">
@@ -56,7 +46,8 @@
         </div>
       </div>
 
-      <nav class="nav">
+      <button type="button" class="mobile-nav-toggle icon-button" id="mobileNavToggle" aria-label="Menu de navegação" aria-controls="mainNav" aria-expanded="false"><i data-lucide="menu"></i></button>
+      <nav class="nav" id="mainNav">
         <button class="nav-button active" data-view="dashboard"><i data-lucide="layout-dashboard"></i><span>🏠 Dashboard</span></button>
         <button class="nav-button tool-toggle" type="button" id="monitorToggle" aria-expanded="false">
           <i data-lucide="boxes"></i><span>📦 Monitoramento</span><i data-lucide="chevron-down"></i>
@@ -88,7 +79,7 @@
       <div class="sidebar-status">
         <span class="status-dot"></span>
         <div>
-          <strong id="lastUpdate">Aguardando importação</strong>
+          <strong id="lastUpdate" title="Horário da importação da expectativa">Aguardando importação</strong>
           <small><span id="cepCount">0</span> CEPs mapeados</small>
         </div>
       </div>
@@ -134,6 +125,7 @@
       </header>
 
       <div class="cloud-status" id="cloudStatus">Nuvem: aguardando dados</div>
+      <p class="muted" id="driverDirectoryNotice" role="status" hidden>Cadastro de motoristas indisponível. Os nomes exibidos vêm da expectativa.</p>
 
       <section class="notice" id="emptyState">
         <div>
@@ -544,7 +536,7 @@
       <section class="view" id="avulsos">
         <div class="damage-grid">
           <section class="panel">
-            <div class="panel-head"><h3>📦 Adicionar BR avulsa</h3></div>
+            <div class="panel-head"><h3>📦 Gerenciar BRs avulsas</h3></div>
             <form class="damage-form" id="avulsoForm">
               <label>
                 <span>BR do pacote</span>
@@ -562,7 +554,10 @@
                 <span>Bairro</span>
                 <strong id="avulsoBairroPreview">Digite a BR</strong>
               </div>
-              <button class="import-button damage-submit" type="submit">Adicionar BRs</button>
+              <div class="avulso-actions">
+                <button class="import-button damage-submit" type="submit"><i data-lucide="plus"></i>Adicionar BRs</button>
+                <button class="text-button danger" id="removeAvulsosBtn" type="button"><i data-lucide="circle-minus"></i>Remover avulsos</button>
+              </div>
               <p class="muted" id="avulsoMessage" aria-live="polite">0 BRs cadastradas.</p>
             </form>
           </section>
@@ -716,9 +711,8 @@
   <script src="vendor/xlsx.full.min.js"></script>
   <script src="vendor/lucide.min.js"></script>
   <script src="vendor/jszip.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="driver-db.js"></script>
-  <script src="app.js?v=mapa-diario-20261202"></script>
+  <script src="app.js?v=avulsos-remover-20261210"></script>
 </body>
 </html>

@@ -1,17 +1,9 @@
 (function () {
   const cepMap = window.TXF_CEP_MAP || {};
-  const driverDb = window.TXF_DRIVER_DB || { byId: {}, byName: {} };
-  const manualDriverCorrections = {
-    3839315: { id: '3839315', name: 'RYAN NUNES' },
-    702410: { id: '702410', name: 'LUIS ROBERTO CIRQUEIRA SAMPAIO' },
-    2074147: { id: '2074147', name: 'RAIQUE DE JESUS SANTOS' },
-    2527410: { id: '2527410', name: 'LARIANE SILVA SANTANA' },
-    2551853: { id: '2551853', name: 'LUIS EDUARDO PORTO PINHEIRO' },
-    2375728: { id: '2375728', name: 'GUSTAVO FERREIRA SANTOS' },
-    2140415: { id: '2140415', name: 'PAULO RICARDO LIMA DE JESUS' },
-    2066856: { id: '2066856', name: 'NATASHA GOMES LOPES' },
-    2139717: { id: '2139717', name: 'PAULO HENRIQUE NOVAIS NUNES' }
-  };
+  let driverDb = { byId: {}, byName: {} };
+  let directoryOwner = '';
+  let authRevision = 0;
+  let verifiedOwner = '';
   const SUPABASE_URL = 'https://ionlbxgwaqyracpztoiv.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_5W-VMD2kk7OmRP1vpEYJ4g_TZCUB93g';
   const CLOUD_TABLE = 'dashboard_state';
@@ -173,6 +165,7 @@
     damageStats: document.getElementById('damageStats'),
     damageTable: document.getElementById('damageTable'),
     avulsoForm: document.getElementById('avulsoForm'),
+    removeAvulsosBtn: document.getElementById('removeAvulsosBtn'),
     avulsoTracking: document.getElementById('avulsoTracking'),
     avulsoBulkTrackings: document.getElementById('avulsoBulkTrackings'),
     avulsoCepPreview: document.getElementById('avulsoCepPreview'),
@@ -373,7 +366,32 @@
 
   function driverRecordById(driverId) {
     const key = driverIdKey(driverId);
-    return manualDriverCorrections[key] || driverDb.byId?.[key] || null;
+    return driverDb.byId[key] || null;
+  }
+
+  async function loadDriverDirectory(session, revision) {
+    const owner = session.user.id || session.user.email;
+    if (directoryOwner === owner) return;
+    const byId = Object.create(null), byName = Object.create(null);
+    try {
+      for (let offset = 0; ; offset += 200) {
+        const { data, error } = await supabaseClient.from('dashboard_drivers')
+          .select('id,name,city,vehicle_type').order('id').range(offset, offset + 199);
+        if (revision !== authRevision) return;
+        if (error) throw error;
+        for (const item of data) {
+          byId[item.id] = { id: item.id, name: item.name, city: item.city, vehicleType: item.vehicle_type };
+          byName[normalizeTextKey(item.name)] = item.id;
+        }
+        if (data.length < 200) break;
+      }
+      if (!Object.keys(byId).length) throw new Error('empty directory');
+      driverDb = { byId, byName };
+      directoryOwner = owner;
+      document.getElementById('driverDirectoryNotice').hidden = true;
+    } catch {
+      if (revision === authRevision) document.getElementById('driverDirectoryNotice').hidden = false;
+    }
   }
 
   function driverRecordByName(name) {
@@ -1068,6 +1086,12 @@
   }
 
   function clearSessionData() {
+    verifiedOwner = '';
+    driverDb = { byId: {}, byName: {} };
+    directoryOwner = '';
+    state.modalVisibleRows = [];
+    if (els.modal?.open) els.modal.close();
+    if (els.modalRows) els.modalRows.textContent = '';
     window.clearTimeout(cloudSaveTimer);
     window.clearTimeout(managerRefreshTimer);
     managerRefreshTimer = null;
@@ -1117,7 +1141,7 @@
 
   function setAuthUi(session) {
     document.body.classList.remove('auth-checking');
-    document.documentElement.classList.toggle('has-auth-session', Boolean(session));
+    if (!session && els.modal?.open) els.modal.close();
     document.body.classList.toggle('auth-locked', !session);
     els.authUserBtn?.classList.toggle('hidden', !session);
     els.logoutBtn?.classList.toggle('hidden', !session);
@@ -1133,29 +1157,48 @@
       .eq('email', email)
       .maybeSingle();
     if (error) {
-      console.warn('verifyAllowedUser', error);
-      return false;
+      throw error;
     }
     return Boolean(data);
   }
 
   async function applySession(session) {
-    currentSession = session || null;
+    const revision = ++authRevision;
     if (!session) {
+      currentSession = null;
       setAuthUi(null);
       clearSessionData();
       return;
     }
     setAuthMessage('Validando acesso...', '');
-    const allowed = await verifyAllowedUser(session);
+    if (verifiedOwner && verifiedOwner !== session.user.email) {
+      currentSession = null;
+      setAuthUi(null);
+      clearSessionData();
+    }
+    let allowed;
+    try {
+      allowed = await verifyAllowedUser(session);
+    } catch {
+      if (revision !== authRevision) return;
+      currentSession = null;
+      setAuthUi(null);
+      setAuthMessage('Não foi possível validar o acesso. Verifique sua conexão e entre novamente.', 'error');
+      return;
+    }
+    if (revision !== authRevision) return;
     if (!allowed) {
-      await supabaseClient.auth.signOut();
       currentSession = null;
       setAuthUi(null);
       clearSessionData();
       setAuthMessage('Usuário sem permissão. Libere este e-mail no Supabase.', 'error');
+      await supabaseClient.auth.signOut();
       return;
     }
+    currentSession = session;
+    verifiedOwner = session.user.email;
+    await loadDriverDirectory(session, revision);
+    if (revision !== authRevision) return;
     setAuthUi(session);
     setAuthMessage('Acesso liberado.', 'ok');
     await startApp();
@@ -1174,21 +1217,35 @@
       return;
     }
     setAuthMessage('Entrando...', '');
-    const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
     if (error) {
       setAuthMessage('Login inválido ou usuário sem acesso.', 'error');
       console.warn('handleAuthSubmit', error);
       return;
     }
-    await applySession(data.session);
   }
 
   async function handleLogout() {
-    await supabaseClient?.auth.signOut();
+    if (hasCloudSavePending() && !window.confirm('Há alterações ainda não confirmadas na nuvem. Sair mesmo assim?')) return;
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) {
+      setCloudStatus('Não foi possível encerrar a sessão. Verifique sua conexão e tente novamente.', 'error');
+      return;
+    }
     currentSession = null;
     setAuthUi(null);
     clearSessionData();
-    setAuthMessage('Sessão encerrada.', '');
+    cachedTrackingMap = null;
+    trackingLocationLoadPromise = null;
+    state.manualCepRegistry = {};
+    let localCacheCleared = true;
+    try {
+      for (const key of [MANUAL_CEP_KEY, AVULSO_KEY, TRACKING_LOCATION_KEY]) localStorage.removeItem(key);
+      if (window.indexedDB) await writeTrackingLocationRegistryToDb({});
+    } catch {
+      localCacheCleared = false;
+    }
+    setAuthMessage(localCacheCleared ? 'Sessão encerrada.' : 'Sessão encerrada. Não foi possível limpar o cache local; em computador compartilhado, limpe os dados deste site.', '');
   }
 
   function cloudHeaders(extra = {}) {
@@ -1651,6 +1708,7 @@
     cloudSaveInProgress = true;
     cloudSavePending = false;
     const saveStartedVersion = localEditVersion;
+    const saveOwner = verifiedOwner;
     let expectedImportId = state.importId;
     let retryFailure = false;
 
@@ -1712,6 +1770,11 @@
 
       setCloudStatus('Nuvem: compactando e salvando última importação...', 'warn');
       const cloudPayload = await encodeCloudPayload(payload);
+      if (!currentSession || verifiedOwner !== saveOwner) return false;
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        return false;
+      }
       const stateUpdate = { payload: cloudPayload, updated_at: payload.savedAt };
       let saveRequest = supabaseClient.from(CLOUD_TABLE);
       if (syncResult.updatedAt) {
@@ -1727,6 +1790,11 @@
         .maybeSingle();
 
       if (error) throw error;
+      if (!currentSession || verifiedOwner !== saveOwner) return false;
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        return false;
+      }
       if (!savedRecord) {
         const latestRecord = await fetchLatestCloudRecord();
         if (importInProgress) {
@@ -2316,8 +2384,7 @@
       id: record?.id || id || '',
       name: driverName,
       vehicleType: record?.vehicleType || '',
-      licensePlate: record?.licensePlate || '',
-      city: record?.city || value(row, 'city'),
+      get city() { return record?.city || value(row, 'city'); },
       known: Boolean(record)
     };
   }
@@ -2387,7 +2454,7 @@
   }
 
   function rowMatches(row, filter) {
-    const status = statusOf(row);
+    const status = filter.kind && filter.kind !== 'all' ? statusOf(row) : '';
     if (filter.tracking && value(row, 'tracking') !== filter.tracking) return false;
     if (filter.kind === 'notDelivered' && status === 'Delivered') return false;
     if (filter.kind === 'Hub_Received' && !isReceived(status)) return false;
@@ -2418,23 +2485,21 @@
   }
 
   function globalFilterMatches(row) {
-    const status = statusOf(row);
-    const city = value(row, 'city');
-    const driver = value(row, 'driver');
+    const status = state.filters.status ? statusOf(row) : '';
+    const city = state.filters.city || state.filters.scope ? value(row, 'city') : '';
     if (state.filters.status === 'notDelivered' && status === 'Delivered') return false;
     if (state.filters.status && state.filters.status !== 'notDelivered' && status !== state.filters.status) return false;
     if (state.filters.city && city !== state.filters.city) return false;
-    if (state.filters.driver && driver !== state.filters.driver) return false;
+    if (state.filters.driver && value(row, 'driver') !== state.filters.driver) return false;
     if (state.filters.scope === 'teixeira' && !isTeixeiraCity(city)) return false;
     if (state.filters.scope === 'interior' && !isInteriorScopeCity(city)) return false;
     return true;
   }
 
   function monitorFilterMatches(row) {
-    const city = value(row, 'city');
-    const driver = value(row, 'driver');
+    const city = state.filters.city || state.filters.scope ? value(row, 'city') : '';
     if (state.filters.city && city !== state.filters.city) return false;
-    if (state.filters.driver && driver !== state.filters.driver) return false;
+    if (state.filters.driver && value(row, 'driver') !== state.filters.driver) return false;
     if (state.filters.scope === 'teixeira' && !isTeixeiraCity(city)) return false;
     if (state.filters.scope === 'interior' && !isInteriorScopeCity(city)) return false;
     return true;
@@ -3752,7 +3817,7 @@
     const existing = state.avulsoRegistry[key];
     if (existing && !existing.deleted) return { tracking, ok: true, duplicate: true };
 
-    const now = new Date().toISOString();
+    const now = new Date(Math.max(Date.now(), registryDateMs(existing?.updatedAt) + 1)).toISOString();
     state.avulsoRegistry[key] = {
       tracking: value(lookup.row, 'tracking') || tracking,
       cep: lookup.cep || '',
@@ -3800,22 +3865,41 @@
     setAvulsoMessage(`${parts.join('; ')}.`, missing.length && !added.length ? 'warn' : '');
   }
 
-  function removeAvulsoEntry(key) {
-    const item = state.avulsoRegistry[key];
-    if (!item || item.deleted || !confirm(`Remover a BR avulsa ${item.tracking}?`)) return;
-    state.avulsoRegistry[key] = {
-      ...item,
-      deleted: true,
-      updatedAt: new Date().toISOString()
-    };
+  function removeAvulsoEntries(trackings, fromForm = false) {
+    const requested = new Set(trackings.map(trackingKey).filter(Boolean));
+    if (!requested.size) {
+      setAvulsoMessage('Informe ao menos uma BR para remover dos avulsos.', 'warn');
+      els.avulsoTracking.focus();
+      return;
+    }
+    const selected = new Set([...requested].filter(key =>
+      Object.hasOwn(state.avulsoRegistry, key) && !state.avulsoRegistry[key].deleted));
+    if (!selected.size) {
+      setAvulsoMessage('Nenhuma das BRs informadas está cadastrada como avulsa.', 'warn');
+      return;
+    }
+    const alvo = selected.size === 1 ? `da BR ${[...selected][0]}` : `de ${number(selected.size)} BRs`;
+    if (!window.confirm(`Remover a marca de avulso ${alvo}? Os pacotes permanecem na expectativa.`)) return;
+    const now = Date.now();
+    for (const key of selected) {
+      const item = state.avulsoRegistry[key];
+      state.avulsoRegistry[key] = { ...item, deleted: true,
+        updatedAt: new Date(Math.max(now, registryDateMs(item.updatedAt) + 1)).toISOString() };
+    }
     state.rows.forEach(row => {
-      if (trackingKey(value(row, 'tracking')) !== key) return;
+      if (!selected.has(trackingKey(value(row, 'tracking')))) return;
       delete row.__txfAvulso;
       delete row.__txfAvulsoCreatedAt;
     });
     persistAvulsoRegistry();
+    if (fromForm) {
+      els.avulsoForm.reset();
+      updateAvulsoPreview();
+    }
     renderAll();
     scheduleCloudSave(350);
+    const ignored = requested.size - selected.size;
+    setAvulsoMessage(`Marca de avulso removida ${alvo}.${ignored ? ` Sem cadastro ativo: ${number(ignored)}.` : ''}`);
   }
 
   function renderAvulsoView() {
@@ -4107,7 +4191,7 @@
     renderActiveView(options.view || activeViewId(), stats);
     refreshCepCount();
     els.emptyState.classList.toggle('hidden', stats.total > 0);
-    els.lastUpdate.textContent = stats.total ? new Date().toLocaleString('pt-BR') : 'Aguardando importação';
+    els.lastUpdate.textContent = state.importedAt ? new Date(state.importedAt).toLocaleString('pt-BR') : 'Aguardando importação';
     runWhenIdle(() => {
       repairVisibleText();
       refreshIcons();
@@ -4281,6 +4365,41 @@
     return allRows;
   }
 
+  function validateExpectation(rows) {
+    const sheets = new Map(), unique = new Map();
+    for (const row of rows) {
+      const source = JSON.stringify([row.__file, row.__sheet]);
+      if (!sheets.has(source)) sheets.set(source, []);
+      sheets.get(source).push(row);
+    }
+    let repeated = 0;
+    for (const group of sheets.values()) {
+      const cols = detectColumns(group);
+      const sheet = clean(group[0].__sheet);
+      const namedStatus = statusConfig[normalizeStatus(sheet)] && !['(vazio)', 'Other'].includes(normalizeStatus(sheet)) ? sheet : '';
+      if (!cols.tracking || (!cols.status && !namedStatus)) {
+        throw new Error(`Falta a coluna de BR ou de status em ${group[0].__file} / ${sheet}. A expectativa anterior foi mantida`);
+      }
+      for (const row of group) {
+        const key = trackingLocationKey(row[cols.tracking]);
+        const status = clean(row[cols.status] || namedStatus);
+        if (!key || !status) throw new Error(`Há uma linha sem BR ou status em ${group[0].__file} / ${sheet}. A expectativa anterior foi mantida`);
+        const prior = unique.get(key);
+        if (prior && normalizeStatus(status) !== normalizeStatus(prior.status)) {
+          throw new Error(`A BR ${key} tem status divergentes no lote. Confira os arquivos; a expectativa anterior foi mantida`);
+        }
+        if (prior) repeated++;
+        const staged = prior || { ...row, tracking: key, status };
+        for (const type of ['city', 'bairro', 'cep', 'driver', 'driverId']) {
+          const item = clean(row[cols[type]]);
+          if (item && !staged[type]) staged[type] = item;
+        }
+        if (!prior) unique.set(key, staged);
+      }
+    }
+    return { rows: [...unique.values()], repeated };
+  }
+
   async function handleFiles(files) {
     if (!files || !files.length) return;
     if (importInProgress) {
@@ -4297,8 +4416,6 @@
     await nextFrame();
 
     try {
-      captureTreatmentRegistryFromRows();
-
       let allRows = [];
       try {
         allRows = await importFilesWithWorker(selectedFiles);
@@ -4314,7 +4431,16 @@
         return;
       }
 
-      setCloudStatus(`Importação: ${number(allRows.length)} pacotes lidos. Montando dashboard...`, 'warn');
+      const staged = validateExpectation(allRows);
+      allRows = staged.rows;
+      if (state.rows.length >= 1000 && allRows.length < state.rows.length / 2 &&
+          trackingDay(state.importedAt) === trackingDay(new Date().toISOString()) &&
+          !window.confirm(`A nova expectativa tem ${number(allRows.length)} BRs; a atual tem ${number(state.rows.length)}. Substituir mesmo assim?`)) {
+        setCloudStatus('Importação cancelada. A expectativa anterior foi mantida.', 'warn');
+        return;
+      }
+      captureTreatmentRegistryFromRows();
+      setCloudStatus(`Importação: ${number(allRows.length)} pacotes únicos. Montando dashboard...`, 'warn');
       await nextFrame();
 
       state.rows = allRows;
@@ -4328,6 +4454,9 @@
       clearFilters();
       state.headers = detectHeaders(allRows);
       state.detectedColumns = detectColumns(allRows);
+      for (const type of Object.keys(columnHints)) {
+        if (state.headers.includes(type)) state.detectedColumns[type] = type;
+      }
       state.columns = { ...state.detectedColumns };
       reapplyDayMap();
       setCloudStatus('Importação: sincronizando tratativas salvas...', 'warn');
@@ -4341,7 +4470,7 @@
       renderAll({ view: 'dashboard' });
       saveCurrentImport(state.stats);
       setView('dashboard', { skipRender: true });
-      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes carregados. Salvando na nuvem em segundo plano...`, 'ok');
+      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes únicos${staged.repeated ? `; ${number(staged.repeated)} linha(s) repetida(s) consolidada(s)` : ''}. Salvando na nuvem...`, 'ok');
       scheduleCloudSave(1200);
     } catch (error) {
       console.error('handleFiles', error);
@@ -4383,7 +4512,6 @@
   }
 
   function openDetails(filter, title) {
-    applyAvulsoRegistryToRows();
     state.currentFilter = filter;
     state.currentRows = filteredRows(filter);
     els.modalTitle.textContent = title || 'Detalhes';
@@ -4415,7 +4543,7 @@
   }
 
   function modalOptionList(rows, getter) {
-    return Array.from(new Set(rows.map(getter).map(clean).filter(Boolean)))
+    return Array.from(new Set(rows.map(getter))).filter(Boolean)
       .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }));
   }
 
@@ -4453,6 +4581,7 @@
   function filteredModalRows() {
     const filters = state.modalFilters || {};
     const query = low(filters.search);
+    if (!query && !filters.status && !filters.city && !filters.bairro && !filters.driver && (!filters.sort || filters.sort === 'default')) return state.currentRows || [];
     const rows = (state.currentRows || []).filter(row => {
       if (filters.status && displayStatusOf(row) !== filters.status) return false;
       if (filters.city && value(row, 'city') !== filters.city) return false;
@@ -4753,6 +4882,11 @@
   }
 
   function bindEvents() {
+    const menu = document.getElementById('mobileNavToggle');
+    menu.addEventListener('click', () => {
+      const open = menu.closest('.sidebar').classList.toggle('menu-open');
+      menu.setAttribute('aria-expanded', String(open));
+    });
     document.querySelectorAll('.nav-button').forEach(button => {
       if (button.dataset.view) button.addEventListener('click', () => setView(button.dataset.view));
     });
@@ -4808,7 +4942,7 @@
       if (removeDamageButton) removeDamageEntry(removeDamageButton.dataset.removeDamage);
 
       const removeAvulsoButton = event.target.closest('[data-remove-avulso]');
-      if (removeAvulsoButton) removeAvulsoEntry(removeAvulsoButton.dataset.removeAvulso);
+      if (removeAvulsoButton) removeAvulsoEntries([removeAvulsoButton.dataset.removeAvulso]);
 
       const deleteCepButton = event.target.closest('[data-delete-cep]');
       if (deleteCepButton) removeManualCepEntry(deleteCepButton.dataset.deleteCep);
@@ -4869,6 +5003,7 @@
     });
     els.avulsoTracking.addEventListener('input', debouncedAvulsoPreview);
     els.avulsoForm.addEventListener('submit', addAvulsoEntries);
+    els.removeAvulsosBtn.addEventListener('click', () => removeAvulsoEntries(parseAvulsoTrackings(), true));
     els.avulsoSearch.addEventListener('input', renderAvulsoView);
     els.manualCepForm?.addEventListener('submit', addManualCepEntry);
     els.trackingLocationImportBtn?.addEventListener('click', () => els.trackingLocationFileInput?.click());
@@ -5109,6 +5244,9 @@
 
   function setView(id, options = {}) {
     const nextId = validViewId(id);
+    const menu = document.getElementById('mobileNavToggle');
+    menu?.closest('.sidebar').classList.remove('menu-open');
+    menu?.setAttribute('aria-expanded', 'false');
     document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.id === nextId));
     document.querySelectorAll('.nav-button').forEach(button => button.classList.toggle('active', button.dataset.view === nextId));
 
@@ -5198,12 +5336,9 @@
       setAuthMessage('Não foi possível carregar o login. Verifique a internet e recarregue.', 'error');
       return;
     }
-    const { data, error } = await supabaseClient.auth.getSession();
-    if (error) console.warn('initAuth', error);
     supabaseClient.auth.onAuthStateChange((_event, session) => {
-      applySession(session);
+      window.setTimeout(() => applySession(session), 0);
     });
-    await applySession(data?.session || null);
   }
 
   initAuth();

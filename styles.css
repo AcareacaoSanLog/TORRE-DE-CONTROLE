@@ -35,23 +35,15 @@ body.auth-locked {
 }
 
 body.auth-locked .app-shell {
-  filter: blur(8px);
-  pointer-events: none;
-  user-select: none;
-}
-
-html.has-auth-session body.auth-locked {
-  overflow: auto;
-}
-
-html.has-auth-session body.auth-locked .app-shell {
-  filter: none;
-  pointer-events: auto;
-  user-select: auto;
-}
-
-html.has-auth-session body.auth-locked .auth-screen {
   display: none;
+}
+
+.mobile-nav-toggle.icon-button { display: none; }
+
+@media (max-width: 680px) {
+  .sidebar .mobile-nav-toggle { display: grid; position: absolute; top: 12px; right: 12px; }
+  .sidebar .brand { padding-right: 54px; }
+  .sidebar:not(.menu-open) .nav, .sidebar:not(.menu-open) .sidebar-status { display: none; }
 }
 
 .auth-screen {
@@ -1278,6 +1270,22 @@ body.auth-checking .auth-card {
 .damage-submit {
   justify-content: center;
 }
+
+.avulso-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
+}
+
+.avulso-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+}
+
+.avulso-actions svg { width: 16px; height: 16px; flex: none; }
 
 .damage-stats {
   grid-template-columns: repeat(3, minmax(130px, 1fr));
