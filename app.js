@@ -897,6 +897,11 @@
     return sheet === 'socbipadasemat' ? 'AT' : sheet === 'receivednaoconfirmados' ? 'RT' : '';
   }
 
+  function sanlogEventSheet(sheet, headers) {
+    return (sheet === 'Bipagens' || sheet === 'Eventos') && headers.includes('SLS Tracking Number') &&
+      Boolean(findLocationColumn(headers, ['Operador', 'Operator', 'Nome do operador'])) && headers.includes('Data') && headers.includes(sheet === 'Eventos' ? 'Evento' : 'Retorno da SPX');
+  }
+
   function scanLayout(headers, sheet) {
     const column = (...aliases) => findLocationColumn(headers, aliases);
     const br = column('SLS Tracking Number', 'BR', 'shipment_id', 'Tracking Number', 'tracking', 'código de rastreio');
@@ -904,7 +909,11 @@
     const errorDescription = column('Descrição do erro', 'Motivo do erro', 'Motivo da falha', 'Mensagem de erro', 'Error message');
     const error = column('Erro', 'Erro de bipagem', 'Error');
     const outcome = column('Resultado', 'Result');
-    const operator = column('Bipador') || column('Operador', 'Operator', 'Nome do operador');
+    const operator = column('Operador', 'Operator', 'Nome do operador');
+    if (sanlogEventSheet(sheet, headers)) {
+      return { br, operator, status: column('Status') || column('Evento'), errorDescription, error, outcome,
+        message: column('Mensagem'), reply: column('Retorno da SPX'), events: true };
+    }
     if (route) {
       const ref = column('ID da ' + route), time = column('Horário');
       return br && operator && ref && time ? {
@@ -942,8 +951,9 @@
       const group = scans.get(br);
       const optional = column => column ? clean(row[column]).replace(/\s+/g, ' ') : '';
       const error = optional(cols.errorDescription) || optional(cols.error), after = optional(cols.after), outcome = optional(cols.outcome);
+      const message = optional(cols.message), reply = optional(cols.reply);
       const finding = [error && 'Erro informado: ' + error, after && 'Evento posterior: ' + after,
-        outcome && 'Resultado: ' + outcome].filter(Boolean).join(' · ');
+        outcome && 'Resultado: ' + outcome, message && 'Mensagem: ' + message, reply && 'Retorno da SPX: ' + reply].filter(Boolean).join(' · ');
       // Later events describe the original scan; they are not new primary scans or status overrides.
       if (cols.route) {
         group.readings.push({
@@ -952,7 +962,8 @@
           afterRef: optional(cols.afterRef), outcome
         });
       }
-      const key = cols.route ? JSON.stringify([cols.route, low(ref)]) : 'status';
+      const key = cols.route ? JSON.stringify([cols.route, low(ref)]) : cols.events
+        ? JSON.stringify(['evento', low(status)]) : 'status';
       const prior = group.entries.get(key);
       if (!prior) group.entries.set(key, { br, status, operator, route: cols.route, ref, conflict: false, findings: new Set() });
       else if (low(prior.status) === low(status) && low(prior.operator) === low(operator)) duplicates++;
@@ -963,7 +974,7 @@
       if (rows.some(row => routeScanSheet(row.__sheet))) {
         throw new Error('No rastreio SanLog, confira as colunas de BR, Operador, Horário e ID da AT ou ID da RT na aba correspondente.');
       }
-      throw new Error('Confira as três colunas necessárias: BR (ou SLS Tracking Number), Bipador (ou Operador) e Status, Erro ou Resultado.');
+      throw new Error('Confira as três colunas necessárias: BR (ou SLS Tracking Number), Operador e Status, Erro ou Resultado.');
     }
     const queue = todaysScanQueue();
     const day = reportDay || queue.day;
@@ -983,8 +994,8 @@
       if (entry.conflict) {
         entry.result = 'Dados divergentes para a mesma BR';
         entry.operator = entry.status = '';
-      } else if (missingEvent && !operator) entry.result = 'Status e bipador não informados';
-      else if (!operator) entry.result = 'Bipador não informado';
+      } else if (missingEvent && !operator) entry.result = 'Status e operador não informados';
+      else if (!operator) entry.result = 'Operador não informado';
       else if (missingEvent) entry.result = 'Status não informado';
       else if (route && !ref) entry.result = `ID da ${route} não informado`;
       else if (!row && !canQueue) entry.result = sameExpectation ? 'Fora da expectativa desse dia' : 'Consulta: outra data';
@@ -1228,6 +1239,13 @@
     const fileDays = new Map(), today = todaysScanQueue().day;
     let allDated = true;
     stageDatedScans(rows, name, row => {
+      if (sanlogEventSheet(row.__sheet, Object.keys(row)) && clean(row.Data)) {
+        const rawDay = typeof row.Data === 'number' ? XLSX.SSF.format('yyyy-mm-dd', row.Data) : clean(row.Data);
+        const brDate = /^(\d{2})\/(\d{2})\/(\d{4})(?:\s|$)/.exec(rawDay);
+        const iso = brDate ? [brDate[3], brDate[2], brDate[1]].join('-') : /^(\d{4}-\d{2}-\d{2})(?:[ T]|$)/.exec(rawDay)?.[1];
+        const ms = iso ? Date.parse(iso + 'T00:00:00Z') : NaN;
+        return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === iso ? iso : '';
+      }
       const source = row.__file || name;
       if (!fileDays.has(source)) {
         const basename = source.split(/[\\/]/).pop();
@@ -1289,8 +1307,13 @@
         }
       }
       if (owner !== verifiedOwner || !currentSession?.access_token || importId !== state.importId || expectedRows !== state.rows) return;
-      if (isJson) stageDatedScans(rows, file.name, row => row.diaRelatorio);
-      else if (rows.some(row => routeScanSheet(row.__sheet))) stageRouteWorkbook(rows, file.name);
+      if (!isJson && !rows.length) {
+        scanMessage = 'Nenhuma linha de dados encontrada. Exporte a planilha com as BRs preenchidas. A expectativa e as bipagens anteriores foram mantidas.';
+        setCloudStatus(scanMessage, 'warn');
+      } else if (isJson) stageDatedScans(rows, file.name, row => row.diaRelatorio);
+      else if (rows.some(row => routeScanSheet(row.__sheet) || sanlogEventSheet(row.__sheet, Object.keys(row)))) {
+        stageRouteWorkbook(rows.filter(row => !['BRs das conferências', 'Recuperações'].includes(row.__sheet)), file.name);
+      }
       else finishScanImport(rows, file.name);
     } catch (error) {
       if (owner !== verifiedOwner || importId !== state.importId) return;
@@ -4890,7 +4913,7 @@
       const day = field(event.diaRelatorio);
       const ms = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day + 'T00:00:00Z') : NaN;
       const valid = Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
-      const row = { BR: field(event.code), Status: field(event.status), Bipador: field(event.bipador), diaRelatorio: valid ? day : '' };
+      const row = { BR: field(event.code), Status: field(event.status), Operador: field(event.operador) || field(event.operator), diaRelatorio: valid ? day : '' };
       const error = field(event.motivoErro) || field(event.erro), result = field(event.resultado);
       if (error) { row.Erro = error; optionalHeaders.add('Erro'); }
       if (result) { row.Resultado = result; optionalHeaders.add('Resultado'); }
