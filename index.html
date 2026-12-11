@@ -65,6 +65,7 @@
         <button class="nav-button" data-view="manager"><i data-lucide="briefcase-business"></i><span>👤 Gestor</span></button>
         <button class="nav-button" data-view="damage"><i data-lucide="triangle-alert"></i><span>⚠️ Avarias</span></button>
         <button class="nav-button" data-view="avulsos"><i data-lucide="package-plus"></i><span>📦 Avulsos</span></button>
+        <button class="nav-button" data-view="bipagem"><i data-lucide="scan-line"></i><span>Conferência Bipagem</span></button>
         <button class="nav-button" data-view="cities"><i data-lucide="map-pin"></i><span>📍 Cidades</span></button>
         <button class="nav-button" data-view="drivers"><i data-lucide="truck"></i><span>🚚 Drivers</span></button>
         <button class="nav-button tool-toggle" type="button" id="toolsToggle" aria-expanded="false">
@@ -576,6 +577,46 @@
         </div>
       </section>
 
+      <section class="view" id="bipagem">
+        <section class="panel">
+          <div class="panel-head avulso-list-head">
+            <div><h3>Conferência de bipagem</h3><small>CSV, Excel, ZIP de planilhas ou JSON unificado SanLog</small></div>
+            <button class="import-button" id="scanImportBtn" type="button" disabled><i data-lucide="upload"></i>Importar bipagem</button>
+            <input class="hidden" id="scanFileInput" type="file" accept=".csv,.xlsx,.xls,.zip,.json">
+          </div>
+          <div id="scanJsonControls" class="avulso-actions hidden">
+            <label class="avulso-search"><span>Dia do relatório SanLog</span><select id="scanJsonDay"></select></label>
+            <button class="text-button" id="scanJsonApply" type="button">Conferir dia</button>
+            <button class="icon-button" id="scanJsonCancel" type="button" title="Fechar relatório" aria-label="Fechar relatório"><i data-lucide="x"></i></button>
+          </div>
+          <p class="muted" id="scanMessage" role="status"></p>
+          <div id="scanResults" class="hidden">
+            <label class="avulso-search"><span>Resultado</span><select id="scanFilter"><option value="">Todas as BRs</option><option value="pending">Somente pendências</option></select></label>
+            <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Status de origem</th><th>Operador</th><th>Resultado da conferência</th><th id="scanHistoryHead" class="hidden">Histórico do arquivo</th></tr></thead><tbody id="scanRows"></tbody></table></div>
+            <div class="panel-head avulso-list-head">
+              <small id="scanPage"></small>
+              <div>
+                <button class="mini-button" id="scanPrev" type="button" title="Página anterior" aria-label="Página anterior"><i data-lucide="chevron-left"></i></button>
+                <button class="mini-button" id="scanNext" type="button" title="Próxima página" aria-label="Próxima página"><i data-lucide="chevron-right"></i></button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="panel">
+          <summary>Aguardando BR na expectativa de hoje (<span id="waitingScanCount">0</span>)</summary>
+          <label class="avulso-search"><span>Buscar BR ou bipador</span><input id="waitingScanSearch" type="search" autocomplete="off"></label>
+          <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Bipagem pendente</th><th>Ação</th></tr></thead><tbody id="waitingScanRows"></tbody></table></div>
+        </details>
+        <section class="panel">
+          <div class="panel-head avulso-list-head">
+            <div><h3>Bipagens na expectativa atual</h3><small id="activeScanCount"></small></div>
+            <button class="text-button danger" id="clearScansBtn" type="button" disabled><i data-lucide="list-minus"></i>Remover bipagens importadas</button>
+          </div>
+          <label class="avulso-search"><span>Buscar BR ou operador</span><input id="activeScanSearch" type="search" autocomplete="off"></label>
+          <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Bipagem</th><th>Ação</th></tr></thead><tbody id="activeScanRows"></tbody></table></div>
+        </section>
+      </section>
+
       <section class="view" id="cities">
         <section class="panel tracking-location-import">
           <div class="panel-head">
@@ -713,6 +754,6 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="app.js?v=avulsos-limpar-todos-20261210"></script>
+  <script src="app.js?v=bipagem-tratativa-resultado-20261211"></script>
 </body>
 </html>

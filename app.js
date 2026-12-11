@@ -20,6 +20,11 @@
   let localEditVersion = 0;
   let lastCloudSavedVersion = 0;
   let importInProgress = false;
+  let scanReport = null;
+  let scanJsonDraft = null;
+  let dailyScanQueue = null;
+  let scanPage = 0;
+  let scanMessage = '';
   let trackingLocationDbPromise = null;
   let trackingLocationLoadPromise = null;
   let cachedTrackingMap = null;
@@ -198,6 +203,26 @@
     trackingLocationImportBtn: document.getElementById('trackingLocationImportBtn'),
     trackingLocationMessage: document.getElementById('trackingLocationMessage'),
     trackingLocationCount: document.getElementById('trackingLocationCount'),
+    scanImportBtn: document.getElementById('scanImportBtn'),
+    scanFileInput: document.getElementById('scanFileInput'),
+    scanJsonControls: document.getElementById('scanJsonControls'),
+    scanJsonDay: document.getElementById('scanJsonDay'),
+    scanJsonApply: document.getElementById('scanJsonApply'),
+    scanJsonCancel: document.getElementById('scanJsonCancel'),
+    scanMessage: document.getElementById('scanMessage'),
+    scanResults: document.getElementById('scanResults'),
+    scanRows: document.getElementById('scanRows'),
+    scanFilter: document.getElementById('scanFilter'),
+    scanPage: document.getElementById('scanPage'),
+    scanPrev: document.getElementById('scanPrev'),
+    scanNext: document.getElementById('scanNext'),
+    activeScanCount: document.getElementById('activeScanCount'),
+    activeScanRows: document.getElementById('activeScanRows'),
+    activeScanSearch: document.getElementById('activeScanSearch'),
+    waitingScanCount: document.getElementById('waitingScanCount'),
+    waitingScanRows: document.getElementById('waitingScanRows'),
+    waitingScanSearch: document.getElementById('waitingScanSearch'),
+    clearScansBtn: document.getElementById('clearScansBtn'),
     driverTable: document.getElementById('driverTable'),
     searchInput: document.getElementById('searchInput'),
     searchResults: document.getElementById('searchResults'),
@@ -754,6 +779,506 @@
     }
   }
 
+  function resetScanResult() {
+    scanJsonDraft = null;
+    els.scanJsonControls?.classList.add('hidden');
+    if (els.scanJsonDay) els.scanJsonDay.textContent = '';
+    scanReport = null;
+    scanMessage = '';
+    scanPage = 0;
+    if (els.scanRows) els.scanRows.textContent = '';
+    if (els.scanMessage) els.scanMessage.textContent = '';
+    if (els.scanFilter) els.scanFilter.value = '';
+    if (els.activeScanRows) els.activeScanRows.textContent = '';
+    if (els.waitingScanRows) els.waitingScanRows.textContent = '';
+    if (els.waitingScanSearch) els.waitingScanSearch.value = '';
+    if (els.waitingScanCount) els.waitingScanCount.textContent = '0';
+    if (els.activeScanSearch) els.activeScanSearch.value = '';
+    if (els.activeScanCount) els.activeScanCount.textContent = '';
+    if (els.clearScansBtn) els.clearScansBtn.disabled = true;
+    els.scanResults?.classList.add('hidden');
+  }
+
+  function todaysScanQueue() {
+    const day = trackingDay(new Date().toISOString());
+    if (dailyScanQueue?.day !== day) dailyScanQueue = { day, entries: new Map() };
+    return dailyScanQueue;
+  }
+
+  function scanQueueKey(br, note) {
+    return JSON.stringify([trackingLocationKey(br), low(note)]);
+  }
+
+  function scanLine(note, detail) {
+    return detail ? `${note} | ${detail}` : note;
+  }
+
+  // Legacy imports store a plain line. Enriched lines keep the original identity for updates and removal.
+  function managedScanText(item) {
+    return typeof item === 'string' ? item : item.text;
+  }
+
+  function managedScanBase(item) {
+    return typeof item === 'string' ? item : item.base;
+  }
+
+  function scanQueuePayload() {
+    const { day, entries } = todaysScanQueue();
+    return { day, entries: [...entries.values()] };
+  }
+
+  function mergeScanQueue(snapshot) {
+    const queue = todaysScanQueue();
+    if (snapshot?.day !== queue.day || !Array.isArray(snapshot.entries)) return;
+    for (const item of snapshot.entries) {
+      const br = trackingLocationKey(item?.br);
+      const note = clean(item?.note);
+      if (!br || !/^Bipado por .+: .+$/.test(note)) continue;
+      const key = scanQueueKey(br, note);
+      // A consumed or cancelled entry wins against an older device's pending copy.
+      const current = queue.entries.get(key);
+      if (!current || item.closed === true || (!current.closed && registryDateMs(item.updatedAt) > registryDateMs(current.updatedAt))) {
+        const detail = clean(item.detail).replace(/\s+/g, ' ');
+        queue.entries.set(key, { br, note, closed: item.closed === true,
+          ...(detail ? { detail, updatedAt: item.updatedAt || '' } : {}) });
+      }
+    }
+  }
+
+  function appendScanNote(row, note, detail = '') {
+    const previous = latestTreatmentOf(row, '');
+    const lines = previous ? previous.split(/\r?\n/) : [];
+    const records = [...(treatmentRecordForRow(row)?.scanNotes || [])];
+    const text = scanLine(note, detail);
+    const recordIndex = records.findIndex(item => low(managedScanBase(item)) === low(note));
+    const lineIndex = recordIndex < 0 ? -1 : lines.lastIndexOf(managedScanText(records[recordIndex]));
+    if (lineIndex >= 0) {
+      if (!detail || low(lines[lineIndex]) === low(text)) return false;
+      lines[lineIndex] = text;
+      records[recordIndex] = { base: note, text };
+    } else {
+      if (lines.some(line => low(line) === low(text))) return false;
+      lines.push(text);
+      records.push(detail ? { base: note, text } : note);
+    }
+    storeRowTreatment(row, lines.join('\n'), records);
+    return true;
+  }
+
+  function matchWaitingScans() {
+    const queue = todaysScanQueue();
+    if (!queue.entries.size || trackingDay(state.importedAt) !== queue.day) return 0;
+    const waiting = new Map();
+    for (const item of queue.entries.values()) {
+      if (item.closed) continue;
+      if (!waiting.has(item.br)) waiting.set(item.br, []);
+      waiting.get(item.br).push(item);
+    }
+    if (!waiting.size) return 0;
+    let matched = 0;
+    for (const row of state.rows) {
+      if (row.__file === 'Avaria manual') continue;
+      const br = trackingLocationKey(raw(row, 'tracking'));
+      const events = waiting.get(br);
+      if (!events) continue;
+      for (const event of events) {
+        appendScanNote(row, event.note, event.detail);
+        event.closed = true;
+        matched++;
+      }
+      waiting.delete(br);
+      if (!waiting.size) break;
+    }
+    return matched;
+  }
+
+  function routeScanSheet(name) {
+    const sheet = normalizedLocationHeader(name || '');
+    return sheet === 'socbipadasemat' ? 'AT' : sheet === 'receivednaoconfirmados' ? 'RT' : '';
+  }
+
+  function scanLayout(headers, sheet) {
+    const column = (...aliases) => findLocationColumn(headers, aliases);
+    const br = column('SLS Tracking Number', 'BR', 'shipment_id', 'Tracking Number', 'tracking', 'código de rastreio');
+    const route = routeScanSheet(sheet);
+    const error = column('Erro', 'Motivo do erro', 'Mensagem de erro', 'Erro de bipagem', 'Error', 'Error message');
+    const outcome = column('Resultado', 'Result');
+    if (route) {
+      const operator = column('Operador'), ref = column('ID da ' + route), time = column('Horário');
+      return br && operator && ref && time ? {
+        br, operator, route, ref, time, after: column('Evento posterior'), afterTime: column('Data e hora do evento'),
+        afterOperator: column('Operador do evento'), afterRef: column('ID da RT ou AT'), error, outcome
+      } : null;
+    }
+    const status = column('Status', 'Shipment Status');
+    const operator = column('Bipador') || column('Operador', 'Operator', 'Nome do operador');
+    return br && status && operator ? { br, status, operator, error, outcome } : null;
+  }
+
+  function routeScanTime(value, withDate = false) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? XLSX.SSF.format(withDate ? 'dd/mm/yyyy hh:mm:ss' : 'hh:mm:ss', value) : clean(value);
+  }
+
+  function reconcileScans(rows, reportDay) {
+    const layouts = new Map(), scans = new Map(), expected = new Map();
+    let ignoredSheets = 0, noTracking = 0, duplicates = 0;
+    for (const row of rows) {
+      const source = JSON.stringify([row.__file, row.__sheet]);
+      if (!layouts.has(source)) {
+        const headers = Object.keys(row).filter(key => !key.startsWith('__'));
+        layouts.set(source, scanLayout(headers, row.__sheet));
+        if (!layouts.get(source)) ignoredSheets++;
+      }
+      const cols = layouts.get(source);
+      if (!cols) continue;
+      const br = trackingLocationKey(row[cols.br]);
+      if (!br) { noTracking++; continue; }
+      const operator = clean(row[cols.operator]).replace(/\s+/g, ' ');
+      const ref = cols.route ? clean(row[cols.ref]).replace(/\s+/g, ' ') : '';
+      const status = cols.route === 'AT' ? 'SOC bipada em AT' : cols.route === 'RT' ? 'Received não confirmado' : clean(row[cols.status]).replace(/\s+/g, ' ');
+      if (!scans.has(br)) scans.set(br, { entries: new Map(), readings: [] });
+      const group = scans.get(br);
+      const optional = column => column ? clean(row[column]).replace(/\s+/g, ' ') : '';
+      const error = optional(cols.error), after = optional(cols.after), outcome = optional(cols.outcome);
+      const finding = [error && 'Erro informado: ' + error, after && 'Evento posterior: ' + after,
+        outcome && 'Resultado: ' + outcome].filter(Boolean).join(' · ');
+      // Later events describe the original scan; they are not new primary scans or status overrides.
+      if (cols.route) {
+        group.readings.push({
+          route: cols.route, ref, operator, time: routeScanTime(row[cols.time]), after, error,
+          afterTime: routeScanTime(cols.afterTime ? row[cols.afterTime] : '', true), afterOperator: optional(cols.afterOperator),
+          afterRef: optional(cols.afterRef), outcome
+        });
+      }
+      const key = cols.route ? JSON.stringify([cols.route, low(ref)]) : 'status';
+      const prior = group.entries.get(key);
+      if (!prior) group.entries.set(key, { br, status, operator, route: cols.route, ref, conflict: false, findings: new Set() });
+      else if (low(prior.status) === low(status) && low(prior.operator) === low(operator)) duplicates++;
+      else prior.conflict = true;
+      if (finding) group.entries.get(key).findings.add(finding);
+    }
+    if (layouts.size === ignoredSheets) {
+      if (rows.some(row => routeScanSheet(row.__sheet))) {
+        throw new Error('No rastreio SanLog, confira as colunas de BR, Operador, Horário e ID da AT ou ID da RT na aba correspondente.');
+      }
+      throw new Error('Nenhuma aba com dados e as três colunas necessárias: BR (ou SLS Tracking Number), Status e Bipador (ou Operador).');
+    }
+    const queue = todaysScanQueue();
+    const day = reportDay || queue.day;
+    const canQueue = day === queue.day;
+    const sameExpectation = trackingDay(state.importedAt) === day;
+    for (const row of sameExpectation ? state.rows : []) {
+      if (row.__file === 'Avaria manual') continue;
+      const br = trackingLocationKey(raw(row, 'tracking'));
+      if (br && scans.has(br)) expected.set(br, row);
+    }
+    const items = [], pending = [];
+    let unchanged = 0, applied = 0, queued = 0, settled = 0, refreshed = 0;
+    function classify(entry) {
+      const { br, status, operator, route, ref } = entry;
+      const row = expected.get(br);
+      if (entry.conflict) {
+        entry.result = 'Dados divergentes para a mesma BR';
+        entry.operator = entry.status = '';
+      } else if (!status && !operator) entry.result = 'Status e bipador não informados';
+      else if (!operator) entry.result = 'Bipador não informado';
+      else if (!status) entry.result = 'Status não informado';
+      else if (route && !ref) entry.result = `ID da ${route} não informado`;
+      else if (!row && !canQueue) entry.result = sameExpectation ? 'Fora da expectativa desse dia' : 'Consulta: outra data';
+      else {
+        const note = route ? `Bipado por ${operator} na ${route} ${ref}: ${status}` : `Bipado por ${operator}: ${status}`;
+        const key = scanQueueKey(br, note);
+        const previous = canQueue ? queue.entries.get(key) : null;
+        const detail = [...entry.findings].sort().join(' / ') || (!previous?.closed && previous?.detail) || '';
+        if (!row) {
+          if (!previous) {
+            queue.entries.set(key, { br, note, closed: false, ...(detail ? { detail, updatedAt: new Date().toISOString() } : {}) });
+            queued++;
+          } else if (!previous.closed && detail && low(detail) !== low(previous.detail)) {
+            previous.detail = detail;
+            previous.updatedAt = new Date(Math.max(Date.now(), registryDateMs(previous.updatedAt) + 1)).toISOString();
+            refreshed++;
+          }
+          entry.result = previous?.closed ? 'Leitura já encerrada neste dia' : 'Aguardando BR na expectativa do dia';
+        } else if (appendScanNote(row, note, detail)) {
+          applied++;
+          entry.result = 'Tratativa registrada';
+        } else {
+          unchanged++;
+          entry.result = 'Já registrada';
+        }
+        if (row && previous && !previous.closed) { previous.closed = true; settled++; }
+      }
+      return Boolean(entry.conflict || !status || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
+    }
+    let hasReadings = false;
+    for (const [br, group] of scans) {
+      const entries = [...group.entries.values()];
+      let needsReview = false;
+      for (const entry of entries) {
+        if (classify(entry)) needsReview = true;
+        delete entry.findings;
+      }
+      const joined = field => [...new Set(entries.map(e => e[field]).filter(Boolean))].join(' / ');
+      const item = entries.length === 1 ? entries[0] : { br, status: joined('status'), operator: joined('operator'), result: joined('result') };
+      if (group.readings.length) { item.readings = group.readings; hasReadings = true; }
+      items.push(item);
+      if (needsReview) pending.push(item);
+    }
+    return { items, pending, applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
+  }
+
+  function renderScanView() {
+    if (!els.scanMessage) return;
+    renderActiveScans();
+    renderWaitingScans();
+    els.scanImportBtn.disabled = importInProgress;
+    els.scanMessage.textContent = scanMessage || (state.rows.length
+      ? `${number(state.rows.length)} pacotes na expectativa atual.` : 'Sem expectativa carregada. As bipagens válidas ficarão aguardando a importação de hoje.');
+    els.scanResults.classList.toggle('hidden', !scanReport);
+    if (!scanReport) return;
+    const items = els.scanFilter.value === 'pending' ? scanReport.pending : scanReport.items;
+    const pages = Math.max(1, Math.ceil(items.length / 100));
+    scanPage = Math.max(0, Math.min(scanPage, pages - 1));
+    els.scanPage.textContent = `${number(items.length)} BRs · Página ${scanPage + 1} de ${pages}`;
+    els.scanPrev.disabled = scanPage === 0;
+    els.scanNext.disabled = scanPage === pages - 1;
+    const showHistory = scanReport.hasReadings;
+    document.getElementById('scanHistoryHead').classList.toggle('hidden', !showHistory);
+    els.scanRows.innerHTML = items.slice(scanPage * 100, (scanPage + 1) * 100).map((item, i) => {
+      const count = item.readings?.length || 0;
+      const history = count ? `<details data-scan-index="${scanPage * 100 + i}"><summary>${number(count)} ${plural(count, 'leitura', 'leituras')}</summary></details>` : '';
+      return `<tr><td>${html(item.br)}</td><td>${html(item.status)}</td><td>${html(item.operator)}</td><td>${html(item.result)}</td>${showHistory ? '<td>' + history + '</td>' : ''}</tr>`;
+    }).join('') || `<tr><td colspan="${showHistory ? 5 : 4}">Nenhuma BR nesta lista.</td></tr>`;
+  }
+
+  function expandScanReadings(event) {
+    const details = event.target;
+    if (!details.open || !details.matches('details[data-scan-index]') || details.childElementCount !== 1 || !scanReport) return;
+    const items = els.scanFilter.value === 'pending' ? scanReport.pending : scanReport.items;
+    const readings = items[Number(details.dataset.scanIndex)]?.readings || [];
+    details.insertAdjacentHTML('beforeend', '<ol>' + readings.map(r => {
+      const primary = [r.time, r.route + ' ' + (r.ref || '(sem ID)'), r.operator].filter(Boolean).join(' · ');
+      const later = [r.after, r.afterTime].filter(Boolean).join(' · ');
+      return `<li><strong>${html(primary)}</strong>${later ? '<br>Evento posterior: ' + html(later) : ''}${r.afterOperator ? '<br>Operador do evento: ' + html(r.afterOperator) : ''}${r.afterRef ? '<br>ID da RT ou AT do evento: ' + html(r.afterRef) : ''}${r.error ? '<br>Erro informado: ' + html(r.error) : ''}${r.outcome ? '<br>Resultado: ' + html(r.outcome) : ''}</li>`;
+    }).join('') + '</ol>');
+  }
+
+  function renderWaitingScans() {
+    if (!els.waitingScanRows) return;
+    const waiting = [...todaysScanQueue().entries.values()].filter(item => !item.closed);
+    els.waitingScanCount.textContent = number(waiting.length);
+    const query = low(els.waitingScanSearch.value);
+    const visible = query ? waiting.filter(i => low(i.br).includes(query) || low(scanLine(i.note, i.detail)).includes(query)) : waiting;
+    els.waitingScanRows.innerHTML = visible.slice(0, 100).map(i =>
+      `<tr><td>${html(i.br)}</td><td>${html(scanLine(i.note, i.detail))}</td><td><button type="button" class="mini-button danger" data-cancel-scan="${html(scanQueueKey(i.br, i.note))}"${importInProgress ? ' disabled' : ''}>Cancelar</button></td></tr>`
+    ).join('') || '<tr><td colspan="3">Nenhuma bipagem aguardando nesta busca.</td></tr>';
+    if (visible.length > 100) els.waitingScanRows.insertAdjacentHTML('beforeend', '<tr><td colspan="3">Exibindo 100 resultados. Refine a busca.</td></tr>');
+  }
+
+  function cancelWaitingScan(key) {
+    const item = todaysScanQueue().entries.get(key);
+    if (!verifiedOwner || !currentSession?.access_token || importInProgress || !item || item.closed) return;
+    if (!window.confirm(`Cancelar a bipagem que aguarda a BR ${item.br}?\n\n${scanLine(item.note, item.detail)}`)) return;
+    item.closed = true;
+    scanReport = null;
+    scanMessage = 'Bipagem pendente cancelada. A expectativa não foi alterada.';
+    scheduleCloudSave(350);
+    renderScanView();
+  }
+
+  function activeScans(br = '') {
+    const result = [];
+    for (const row of state.rows) {
+      const key = trackingKey(raw(row, 'tracking'));
+      if (!key || (br && key !== br) || row.__file === 'Avaria manual') continue;
+      const record = state.treatmentRegistry[key];
+      if (!record?.treatment?.includes('Bipado por ') && !row.__txfTratativa?.includes('Bipado por ')) continue;
+      const note = latestTreatmentOf(row);
+      const imported = record?.scanNotes || [];
+      const lines = new Set(note.split(/\r?\n/));
+      for (const line of lines) {
+        if (!/^Bipado por .+: .+$/.test(line)) continue;
+        const managed = imported.find(item => managedScanText(item) === line);
+        result.push({ row, key, line, base: managed ? managedScanBase(managed) : line, verified: Boolean(managed) });
+      }
+    }
+    return result;
+  }
+
+  function renderActiveScans() {
+    if (!els.activeScanRows) return;
+    const items = activeScans();
+    const query = low(els.activeScanSearch.value);
+    const visible = query ? items.filter(i => low(i.key).includes(query) || low(i.line).includes(query)) : items;
+    const limit = 100;
+    els.activeScanCount.textContent = visible.length > limit
+      ? `Exibindo ${limit} de ${number(visible.length)} bipagens. Refine a busca.`
+      : `${number(visible.length)} ${plural(visible.length, 'bipagem', 'bipagens')}${query ? ' na busca' : ' na expectativa'}.`;
+    els.clearScansBtn.disabled = importInProgress || !items.some(i => i.verified);
+    els.activeScanRows.innerHTML = visible.slice(0, limit).map(i =>
+      `<tr><td>${html(i.key)}</td><td>${html(i.line)}</td><td><button type="button" class="mini-button danger" data-scan-br="${html(i.key)}" data-scan-note="${html(i.line)}"${importInProgress ? ' disabled' : ''}>${i.verified ? 'Remover' : 'Revisar anotação'}</button></td></tr>`
+    ).join('') || '<tr><td colspan="3">Nenhuma bipagem encontrada.</td></tr>';
+  }
+
+  function removeScans(br = '', note = '') {
+    if (importInProgress || !verifiedOwner || !currentSession?.access_token) return;
+    const targets = activeScans(br).filter(i => br ? i.line === note : i.verified);
+    if (!targets.length) return;
+    const prompt = br
+      ? `${targets[0].verified ? 'Remover esta bipagem' : 'Anotação sem identificação de origem. Remover exatamente esta linha'} da BR ${br}?\n\n${note}`
+      : `Remover todas as ${number(targets.length)} bipagens com origem confirmada na expectativa atual, inclusive as que estão fora da busca?`;
+    if (!window.confirm(`${prompt}\n\nOs pacotes, os status e as outras tratativas serão mantidos.`)) return;
+    const byRow = new Map();
+    const queue = todaysScanQueue();
+    for (const { row, key, line, base, verified } of targets) {
+      if (verified) queue.entries.set(scanQueueKey(key, base), { br: trackingLocationKey(key), note: base, closed: true });
+      if (!byRow.has(row)) byRow.set(row, new Set());
+      byRow.get(row).add(line);
+    }
+    for (const [row, removed] of byRow) {
+      const lines = latestTreatmentOf(row).split(/\r?\n/);
+      const keep = (treatmentRecordForRow(row)?.scanNotes || []).filter(item => !removed.has(managedScanText(item)));
+      for (const line of removed) {
+        const index = lines.lastIndexOf(line);
+        if (index !== -1) lines.splice(index, 1);
+      }
+      storeRowTreatment(row, lines.join('\n'), keep);
+    }
+    scanReport = null;
+    scanMessage = `Bipagens removidas: ${number(targets.length)}. Pacotes mantidos na expectativa.`;
+    scheduleCloudSave(350);
+    renderAll();
+  }
+
+  function finishScanImport(rows, label, reportDay) {
+    scanPage = 0;
+    if (els.scanFilter) els.scanFilter.value = '';
+    scanReport = reconcileScans(rows, reportDay);
+    const { applied, queued, settled, refreshed, unchanged, pending, duplicates, noTracking, ignoredSheets } = scanReport;
+    const readOnly = reportDay && reportDay !== trackingDay(state.importedAt) && reportDay !== todaysScanQueue().day;
+    scanMessage = readOnly
+      ? `${label}: somente consulta. Nenhuma tratativa ou pendência de hoje foi alterada. ${number(pending.length)} BR(s) para revisar.`
+      : `${label}: ${number(applied)} tratativa(s) registrada(s), ${number(unchanged)} já registrada(s), ${number(pending.length)} BR(s) com pendência.`;
+    if (scanReport.hasReadings) {
+      const traced = scanReport.items.filter(i => i.readings);
+      scanMessage += ` Histórico do rastreio: ${number(traced.reduce((n, i) => n + i.readings.length, 0))} leituras em ${number(traced.length)} BRs.`;
+    }
+    if (duplicates) scanMessage += scanReport.hasReadings ? ` Leituras adicionais da mesma bipagem: ${number(duplicates)}.` : ` ${number(duplicates)} linha(s) repetida(s).`;
+    if (noTracking) scanMessage += ` ${number(noTracking)} linha(s) sem BR.`;
+    if (ignoredSheets) scanMessage += ` ${number(ignoredSheets)} aba(s) sem as colunas necessárias.`;
+    if (queued) scanMessage += ` ${number(queued)} nova(s) bipagem(ns) guardada(s) para a expectativa de hoje.`;
+    if (refreshed) scanMessage += ` Resultado atualizado em ${number(refreshed)} bipagem(ns) aguardando a BR.`;
+    const changed = applied || queued || settled || refreshed;
+    setCloudStatus(changed ? 'Bipagem conferida. Aguardando salvamento na nuvem.' : 'Bipagem conferida. Nenhuma alteração.', changed ? 'warn' : 'ok');
+    if (changed) {
+      scheduleCloudSave(900);
+      renderAll();
+    }
+  }
+
+  function stageDatedScans(rows, name, dayForRow) {
+    const days = new Map();
+    let invalidDates = 0;
+    for (const row of rows) {
+      const day = dayForRow(row);
+      if (!day) { invalidDates++; continue; }
+      if (!days.has(day)) days.set(day, []);
+      days.get(day).push(row);
+    }
+    if (!days.size) throw new Error('O relatório não contém leituras com data válida.');
+    const dates = [...days.keys()].sort().reverse();
+    const selected = [todaysScanQueue().day, trackingDay(state.importedAt)].find(date => days.has(date)) || dates[0];
+    scanJsonDraft = { name, days, invalidDates, owner: verifiedOwner, importId: state.importId };
+    if (els.scanJsonDay) {
+      els.scanJsonDay.replaceChildren(...dates.map(day =>
+        new Option(`${day.split('-').reverse().join('/')} (${number(days.get(day).length)} eventos)`, day)
+      ));
+      els.scanJsonDay.value = selected;
+    }
+    els.scanJsonControls?.classList.remove('hidden');
+    describeScanJsonDay(selected);
+    setCloudStatus('Relatório SanLog lido. Confira a data antes de continuar.', 'ok');
+  }
+
+  function stageRouteWorkbook(rows, name) {
+    const fileDays = new Map(), today = todaysScanQueue().day;
+    stageDatedScans(rows, name, row => {
+      const source = row.__file || name;
+      if (!fileDays.has(source)) {
+        const basename = source.split(/[\\/]/).pop();
+        const date = basename.match(/(?:^|\D)(\d{4}-\d{2}-\d{2})(?!\d)/)?.[1];
+        const ms = date && Date.parse(date + 'T00:00:00Z');
+        // The time of a subsequent event is not the date of the original scan.
+        fileDays.set(source, !date ? today : Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date ? date : '');
+      }
+      return fileDays.get(source);
+    });
+  }
+
+  function describeScanJsonDay(day) {
+    if (!scanJsonDraft?.days.has(day)) return;
+    scanReport = null;
+    const today = day === todaysScanQueue().day;
+    const same = day === trackingDay(state.importedAt);
+    scanMessage = today ? 'Relatório de hoje. BRs fora da expectativa ficarão aguardando.'
+      : same ? 'Relatório da mesma data da expectativa aberta. Somente as BRs presentes serão atualizadas.'
+      : 'A data do relatório não corresponde à expectativa aberta nem a hoje. Disponível somente para consulta.';
+    if (scanJsonDraft.invalidDates) scanMessage += ` Eventos ignorados por data inválida: ${number(scanJsonDraft.invalidDates)}.`;
+    if (els.scanJsonApply) els.scanJsonApply.textContent = today || same ? 'Aplicar bipagens do dia' : 'Consultar dia';
+    renderScanView();
+  }
+
+  function confirmScanJsonDay(day) {
+    const draft = scanJsonDraft;
+    if (!draft?.days.has(day) || importInProgress || !currentSession?.access_token || !verifiedOwner ||
+        draft.owner !== verifiedOwner || draft.importId !== state.importId) return;
+    try {
+      finishScanImport(draft.days.get(day), `${draft.name} · ${day.split('-').reverse().join('/')}`, day);
+    } catch (error) {
+      scanReport = null;
+      scanMessage = `Não foi possível conferir esse dia: ${friendlyCloudError(error)}`;
+      setCloudStatus(scanMessage, 'error');
+    }
+    renderScanView();
+  }
+
+  async function handleScanFile(file) {
+    if (!file || importInProgress) return;
+    const owner = verifiedOwner, importId = state.importId, expectedRows = state.rows;
+    resetScanResult();
+    try {
+      if (!owner || !currentSession?.access_token) throw new Error('Entre novamente para conferir a bipagem.');
+      if (!/\.(csv|xlsx|xls|zip|json)$/i.test(file.name)) throw new Error('Selecione um CSV, Excel, ZIP de planilhas ou JSON unificado SanLog.');
+      scanMessage = 'Lendo o arquivo de bipagem...';
+      setImportBusy(true, scanMessage);
+      renderScanView();
+      let rows;
+      const isJson = /\.json$/i.test(file.name);
+      if (isJson) rows = await importFilesWithWorker([file], 'sanlog');
+      else {
+        try { rows = await importFilesWithWorker([file], true); }
+        catch {
+          rows = [];
+          await importExpectationFile(file, rows, true);
+        }
+      }
+      if (owner !== verifiedOwner || !currentSession?.access_token || importId !== state.importId || expectedRows !== state.rows) return;
+      if (isJson) stageDatedScans(rows, file.name, row => row.diaRelatorio);
+      else if (rows.some(row => routeScanSheet(row.__sheet))) stageRouteWorkbook(rows, file.name);
+      else finishScanImport(rows, file.name);
+    } catch (error) {
+      if (owner !== verifiedOwner || importId !== state.importId) return;
+      scanMessage = `Não foi possível concluir a conferência: ${friendlyCloudError(error)}`;
+      setCloudStatus(scanMessage, 'error');
+    } finally {
+      if (els.scanFileInput) els.scanFileInput.value = '';
+      setImportBusy(false);
+      renderScanView();
+    }
+  }
+
   function normalizeAvulsoRegistry(registry) {
     return Object.entries(registry || {}).reduce((normalized, [key, item]) => {
       const tracking = clean(item?.tracking || key).toUpperCase();
@@ -1087,7 +1612,9 @@
   }
 
   function clearSessionData() {
+    dailyScanQueue = null;
     verifiedOwner = '';
+    resetScanResult();
     driverDb = { byId: {}, byName: {} };
     directoryOwner = '';
     state.modalVisibleRows = [];
@@ -1323,6 +1850,7 @@
     return Object.fromEntries(Object.entries(state.treatmentRegistry || {}).map(([key, item]) => [key, {
       tracking: item.tracking || key,
       treatment: item.treatment || '',
+      ...(item.scanNotes ? { scanNotes: item.scanNotes } : {}),
       statusAction: item.statusAction || '',
       statusOverride: item.statusOverride || '',
       deleted: Boolean(item.deleted),
@@ -1368,6 +1896,11 @@
     return {
       tracking,
       treatment: clean(item.treatment || item.__txfTratativa || ''),
+      ...(Array.isArray(item.scanNotes) ? { scanNotes: item.scanNotes.flatMap(s => {
+        if (typeof s === 'string') return [s];
+        return s && typeof s.base === 'string' && typeof s.text === 'string' && s.base && s.text.startsWith(s.base + ' | ') && !/[\r\n]/.test(s.text)
+          ? [{ base: s.base, text: s.text }] : [];
+      }) } : {}),
       statusAction: clean(item.statusAction || item.__txfStatusAction || ''),
       statusOverride: clean(item.statusOverride || item.__txfStatusOverride || ''),
       deleted: Boolean(item.deleted),
@@ -1387,6 +1920,7 @@
       return {
         tracking: incoming.tracking || current.tracking,
         treatment: incoming.treatment || '',
+        ...(incoming.scanNotes ? { scanNotes: incoming.scanNotes } : {}),
         statusAction: incoming.statusAction || '',
         statusOverride: incoming.statusOverride || '',
         deleted: Boolean(incoming.deleted),
@@ -1394,9 +1928,11 @@
       };
     }
     if (incomingMs === currentMs && !current.deleted && !incoming.deleted) {
+      const annotated = incoming.scanNotes ? incoming : current.scanNotes ? current : null;
       return {
         tracking: current.tracking || incoming.tracking,
-        treatment: current.treatment || incoming.treatment || '',
+        treatment: annotated ? annotated.treatment : current.treatment || incoming.treatment || '',
+        ...(annotated ? { scanNotes: annotated.scanNotes } : {}),
         statusAction: current.statusAction || incoming.statusAction || '',
         statusOverride: current.statusOverride || incoming.statusOverride || '',
         deleted: false,
@@ -1549,6 +2085,7 @@
   }
 
   function cloudImportTimestamp(payload) {
+    if (Array.isArray(payload?.rows) && !payload.rows.length) return 0;
     const timestamp = Date.parse(payload?.importedAt || payload?.savedAt || '');
     return Number.isFinite(timestamp) ? timestamp : 0;
   }
@@ -1564,6 +2101,7 @@
 
   async function mergeProtectedDataFromPayload(payload, options = {}) {
     if (!payload) return false;
+    mergeScanQueue(payload.dailyScanQueue);
     const cloudRows = Array.isArray(payload.rows) ? payload.rows : [];
     const remoteTreatments = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(cloudRows),
@@ -1589,6 +2127,7 @@
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
+      matchWaitingScans();
     }
     return true;
   }
@@ -1597,8 +2136,10 @@
     if (!currentSession?.access_token || !supabaseClient) {
       return options.returnPayload ? { ok: false, payload: null, updatedAt: '' } : true;
     }
+    const owner = verifiedOwner;
     try {
       const record = await fetchLatestCloudRecord();
+      if (verifiedOwner !== owner || !currentSession?.access_token) throw new Error('Sessão alterada durante a sincronização.');
       const payload = record?.payload || null;
       if (payload) await mergeProtectedDataFromPayload(payload, options);
       return options.returnPayload ? { ok: true, payload, updatedAt: record?.updated_at || '' } : true;
@@ -1610,6 +2151,7 @@
   }
 
   async function applyCloudRows(payload) {
+    mergeScanQueue(payload?.dailyScanQueue);
     const rows = Array.isArray(payload?.rows) ? payload.rows : [];
     state.rows = rows;
     state.headers = ['tracking', 'status', 'cep', 'city', 'bairro', 'driverId', 'driver'];
@@ -1636,7 +2178,7 @@
     persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload?.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
-    const scope = payload?.importedAt || payload?.savedAt || '';
+    const scope = rows.length ? payload?.importedAt || payload?.savedAt || '' : '';
     state.importedAt = scope;
     reapplyDayMap();
     await restoreTrackingMap(payload);
@@ -1647,6 +2189,7 @@
     );
     state.importFiles = Array.isArray(payload?.files) ? payload.files : ['importação salva na nuvem'];
     state.importId = `cloud-${payload?.savedAt || Date.now()}`;
+    resetScanResult();
     state.routeCities = [];
     state.routeCity = '';
     state.routeSelectionTouched = false;
@@ -1656,8 +2199,10 @@
     applyDamageRegistryToRows();
     applyAvulsoRegistryToRows();
     applyTreatmentRegistryToRows();
+    const matched = matchWaitingScans();
     clearFilters();
     renderAll();
+    return matched;
   }
 
   function friendlyCloudError(error) {
@@ -1669,6 +2214,11 @@
     if (raw.includes('payload') || raw.includes('too large') || raw.includes('413')) return 'arquivo muito grande para salvar na nuvem';
     if (raw.includes('does not exist')) return 'tabela ou coluna não encontrada no Supabase';
     return raw.length > 180 ? `${raw.slice(0, 180)}...` : raw;
+  }
+
+  function hasDataToSave() {
+    return Boolean(state.rows.length || Object.keys(state.avulsoRegistry || {}).length ||
+      Object.keys(state.trackingLocationRegistry || {}).length || todaysScanQueue().entries.size);
   }
 
   async function saveCloudState() {
@@ -1691,7 +2241,7 @@
       setCloudStatus('Nuvem: entre com login para salvar.', 'warn');
       return false;
     }
-    if (!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length && !Object.keys(state.trackingLocationRegistry || {}).length) {
+    if (!hasDataToSave()) {
       window.clearTimeout(cloudSaveTimer);
       cloudSaveTimer = null;
       cloudSavePending = false;
@@ -1716,11 +2266,12 @@
     try {
       if (!state.rows.length) {
         const latestRecord = await fetchLatestCloudRecord();
-        if (importInProgress) {
+        if (!currentSession || verifiedOwner !== saveOwner) return false;
+        if (importInProgress || expectedImportId !== state.importId) {
           cloudSavePending = true;
           return false;
         }
-        if (latestRecord?.payload) {
+        if (latestRecord?.payload?.rows?.length) {
           await applyCloudRows(latestRecord.payload);
           expectedImportId = state.importId;
         }
@@ -1753,15 +2304,18 @@
         return false;
       }
 
+      applyTreatmentRegistryToRows();
+      if (matchWaitingScans()) renderAll();
       const payload = {
         version: 3,
         savedAt: new Date().toISOString(),
-        importedAt: state.importedAt || new Date().toISOString(),
+        importedAt: state.importedAt || (state.rows.length ? new Date().toISOString() : ''),
         files: state.importFiles.slice(),
         rows: normalizedCloudRows(),
         damageRegistry: normalizedDamageRegistry(),
         avulsoRegistry: normalizedAvulsoRegistry(),
         treatmentRegistry: normalizedTreatmentRegistry(),
+        dailyScanQueue: scanQueuePayload(),
         manualCepRegistry: normalizedManualCepRegistry(),
         trackingLocationRegistry: currentDayMap()?.registry || {},
         trackingMapDay: trackingDay(state.importedAt),
@@ -1833,7 +2387,7 @@
       cloudSaveInProgress = false;
       if (retryFailure) cloudRetryAttempt += 1;
       const hasEditsAfterSaveStarted = localEditVersion > saveStartedVersion;
-      if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && (state.rows.length || Object.keys(state.avulsoRegistry || {}).length || Object.keys(state.trackingLocationRegistry || {}).length) && currentSession?.access_token && supabaseClient) {
+      if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && hasDataToSave() && currentSession?.access_token && supabaseClient) {
         cloudSavePending = true;
         window.clearTimeout(cloudSaveTimer);
         if (!importInProgress) {
@@ -1852,7 +2406,7 @@
   }
 
   function scheduleCloudSave(delay = 900, options = {}) {
-    if ((!state.rows.length && !Object.keys(state.avulsoRegistry || {}).length && !Object.keys(state.trackingLocationRegistry || {}).length) || !currentSession?.access_token) return;
+    if (!currentSession?.access_token || !hasDataToSave()) return;
     if (options.markDirty !== false) markCloudDirty();
     else cloudSavePending = true;
     window.clearTimeout(cloudSaveTimer);
@@ -1892,9 +2446,10 @@
         if (!options.silent) setCloudStatus('Nuvem: nenhuma importação salva ainda.', 'warn');
         return false;
       }
-      await applyCloudRows(payload);
+      const matched = await applyCloudRows(payload);
       const savedAt = data[0].updated_at || payload?.savedAt;
       setCloudStatus(`Nuvem: importação carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
+      if (matched) scheduleCloudSave(900);
       if (options.openDashboard) setView('dashboard', { persist: false });
       return true;
     } catch (error) {
@@ -1964,6 +2519,7 @@
     const recordMs = registryDateMs(record.updatedAt);
     if (recordMs >= rowMs) {
       if (record.deleted) return '';
+      if (record.scanNotes) return clean(record.treatment || fallback);
       return clean(record.treatment || rowTreatment || fallback);
     }
     return rowTreatment || clean(fallback);
@@ -2078,6 +2634,9 @@
     const statusAction = clean(row.__txfStatusAction || '');
     const statusOverride = row.__txfStatusOverride || '';
     const existing = state.treatmentRegistry[key] || {};
+    const priorScans = options.scanNotes ?? existing.scanNotes;
+    const lines = priorScans?.length ? new Set(treatment.split(/\r?\n/)) : null;
+    const scanNotes = priorScans?.filter(item => lines.has(managedScanText(item)));
     const deleted = !treatment && !statusAction && !statusOverride;
     const changed = !existing.updatedAt
       || existing.treatment !== treatment
@@ -2085,12 +2644,13 @@
       || existing.statusOverride !== statusOverride
       || Boolean(existing.deleted) !== deleted;
     const updatedAt = options.forceTouch || changed
-      ? new Date().toISOString()
+      ? new Date(Math.max(Date.now(), registryDateMs(existing.updatedAt) + 1, registryDateMs(row.__txfTreatmentUpdatedAt) + 1)).toISOString()
       : (existing.updatedAt || row.__txfTreatmentUpdatedAt || '');
 
     state.treatmentRegistry[key] = {
       tracking: key,
       treatment: deleted ? '' : treatment,
+      ...(scanNotes ? { scanNotes } : {}),
       statusAction: deleted ? '' : statusAction,
       statusOverride: deleted ? '' : statusOverride,
       deleted,
@@ -2120,7 +2680,7 @@
         row.__txfTreatmentUpdatedAt = registryItem.updatedAt || row.__txfTreatmentUpdatedAt || '';
         return;
       }
-      if (registryItem.treatment) row.__txfTratativa = registryItem.treatment;
+      if (registryItem.treatment || registryItem.scanNotes) row.__txfTratativa = registryItem.treatment;
       if (registryItem.statusAction) row.__txfStatusAction = registryItem.statusAction;
       const registryOverride = registryItem.statusAction === 'Criado AT' ? 'Hub_Assigned' : registryItem.statusOverride;
       if (registryOverride && (isReceived(realStatus) || isSocLH(realStatus))) {
@@ -4194,6 +4754,9 @@
       case 'avulsos':
         renderAvulsoView();
         break;
+      case 'bipagem':
+        renderScanView();
+        break;
       case 'search':
         renderSearch();
         break;
@@ -4261,16 +4824,64 @@
     });
     if (els.trackingLocationImportBtn) els.trackingLocationImportBtn.disabled = isBusy;
     if (els.trackingLocationFileInput) els.trackingLocationFileInput.disabled = isBusy;
+    if (els.scanImportBtn) els.scanImportBtn.disabled = isBusy;
+    if (els.scanFileInput) els.scanFileInput.disabled = isBusy;
+    if (els.scanJsonApply) els.scanJsonApply.disabled = isBusy;
+    if (els.scanJsonDay) els.scanJsonDay.disabled = isBusy;
     if (message) setCloudStatus(message, isBusy ? 'warn' : 'ok');
     if (!isBusy && cloudSavePending && !cloudSaveInProgress && !cloudSaveTimer && cloudRetryAttempt < CLOUD_SAVE_RETRY_DELAYS.length && currentSession?.access_token && supabaseClient) {
       cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
     }
   }
 
+  // Also embedded in the import worker. CSV operator names may be UTF-8 or Windows-1252.
+  function readScanWorkbook(data, filename) {
+    if (!/\.csv$/i.test(filename)) return XLSX.read(data, { type: 'array' });
+    const bytes = new Uint8Array(data);
+    let text;
+    if (bytes[0] === 255 && bytes[1] === 254) text = new TextDecoder('utf-16le').decode(bytes);
+    else if (bytes[0] === 254 && bytes[1] === 255) text = new TextDecoder('utf-16be').decode(bytes);
+    else {
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch { text = new TextDecoder('windows-1252').decode(bytes); }
+    }
+    return XLSX.read(text, { type: 'string', raw: true });
+  }
+
+  // Keep only the four fields needed for reconciliation. Never transfer the raw backup to the UI or the cloud.
+  async function readSanlogEvents(file) {
+    if (file.size > 256 * 1024 * 1024) throw new Error('O JSON excede 256 MB. Exporte um relatório menor.');
+    const text = await file.text();
+    let data;
+    try { data = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text); }
+    catch { throw new Error('JSON inválido. Confira o arquivo exportado pela SanLog.'); }
+    if (data?.formato !== 'sanlog-unificado-v1' || !Array.isArray(data.eventos)) {
+      throw new Error('Formato incompatível. Selecione um JSON sanlog-unificado-v1 com a lista de eventos.');
+    }
+    const field = value => typeof value === 'string' ? value.trim() : '';
+    const rows = [];
+    const optionalHeaders = new Set();
+    for (const event of data.eventos) {
+      if (event?.kind !== 'eventoDetalhado') continue;
+      const day = field(event.diaRelatorio);
+      const ms = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day + 'T00:00:00Z') : NaN;
+      const valid = Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+      const row = { BR: field(event.code), Status: field(event.status), Bipador: field(event.bipador), diaRelatorio: valid ? day : '' };
+      const error = field(event.motivoErro) || field(event.erro), result = field(event.resultado);
+      if (error) { row.Erro = error; optionalHeaders.add('Erro'); }
+      if (result) { row.Resultado = result; optionalHeaders.add('Resultado'); }
+      rows.push(row);
+    }
+    for (const key of optionalHeaders) for (const row of rows) row[key] ??= '';
+    return rows;
+  }
+
   function createImportWorker() {
     if (!window.Worker || !window.Blob || !window.URL) return null;
     const workerCode = `
       let libsReady = false;
+      ${readScanWorkbook.toString()}
+      ${readSanlogEvents.toString()}
       function postProgress(message) { self.postMessage({ type: 'progress', message }); }
       function cleanText(value) { return String(value ?? '').trim(); }
       function loadLibs(baseUrl, needsZip) {
@@ -4280,8 +4891,8 @@
         }
         if (needsZip && typeof JSZip === 'undefined') importScripts(baseUrl + 'vendor/jszip.min.js');
       }
-      function importWorkbookRows(buffer, filename, targetRows) {
-        const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+      function importWorkbookRows(buffer, filename, targetRows, scan) {
+        const workbook = scan ? readScanWorkbook(buffer, filename) : XLSX.read(buffer, { type: 'array', cellDates: false });
         workbook.SheetNames.forEach(sheetName => {
           const sheet = workbook.Sheets[sheetName];
           const json = XLSX.utils.sheet_to_json(sheet, { defval: '', blankrows: false });
@@ -4291,10 +4902,14 @@
         });
       }
       self.onmessage = async event => {
-        const { files, baseUrl } = event.data || {};
+        const { files, baseUrl, scan } = event.data || {};
         const rows = [];
         try {
           const list = Array.from(files || []);
+          if (scan === 'sanlog') {
+            self.postMessage({ type: 'done', rows: await readSanlogEvents(list[0]) });
+            return;
+          }
           const needsZip = list.some(file => cleanText(file.name).toLowerCase().endsWith('.zip'));
           loadLibs(baseUrl, needsZip);
           for (let i = 0; i < list.length; i += 1) {
@@ -4308,11 +4923,11 @@
               for (const entry of entries) {
                 postProgress('Lendo ' + entry.name + '...');
                 const data = await entry.async('arraybuffer');
-                importWorkbookRows(data, filename + '/' + entry.name, rows);
+                importWorkbookRows(data, filename + '/' + entry.name, rows, scan);
               }
             } else if (/\\.(csv|xlsx|xls)$/i.test(filename)) {
               const data = await file.arrayBuffer();
-              importWorkbookRows(data, filename, rows);
+              importWorkbookRows(data, filename, rows, scan);
             }
           }
           self.postMessage({ type: 'done', rows });
@@ -4330,9 +4945,9 @@
     }
   }
 
-  function importFilesWithWorker(files) {
+  function importFilesWithWorker(files, scan = false) {
     const worker = createImportWorker();
-    if (!worker) return Promise.reject(new Error('Worker indisponível'));
+    if (!worker) return scan === 'sanlog' ? readSanlogEvents(files[0]) : Promise.reject(new Error('Worker indisponível'));
     const baseUrl = new URL('./', window.location.href).href;
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -4365,7 +4980,7 @@
         worker.terminate();
         reject(error);
       };
-      worker.postMessage({ files: Array.from(files), baseUrl });
+      worker.postMessage({ files: Array.from(files), baseUrl, scan });
     });
   }
 
@@ -4460,6 +5075,7 @@
 
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      resetScanResult();
       state.importedAt = new Date().toISOString();
       state.importFiles = selectedFiles.map(file => file.name);
       state.routeCities = [];
@@ -4480,12 +5096,12 @@
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
-
+      const matchedScans = matchWaitingScans();
       await nextFrame();
       renderAll({ view: 'dashboard' });
       saveCurrentImport(state.stats);
       setView('dashboard', { skipRender: true });
-      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes únicos${staged.repeated ? `; ${number(staged.repeated)} linha(s) repetida(s) consolidada(s)` : ''}. Salvando na nuvem...`, 'ok');
+      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes únicos${staged.repeated ? `; ${number(staged.repeated)} linha(s) repetida(s) consolidada(s)` : ''}.${matchedScans ? ` Bipagens do dia vinculadas: ${number(matchedScans)}.` : ''} Salvando na nuvem...`, 'ok');
       scheduleCloudSave(1200);
     } catch (error) {
       console.error('handleFiles', error);
@@ -4497,10 +5113,11 @@
     }
   }
 
-  async function importExpectationFile(file, targetRows) {
+  async function importExpectationFile(file, targetRows, scan = false) {
     const filename = clean(file.name);
     if (filename.toLowerCase().endsWith('.zip')) {
       if (typeof JSZip === 'undefined') {
+        if (scan) throw new Error('Biblioteca ZIP indisponível.');
         alert('A biblioteca ZIP não carregou. Confira se vendor/jszip.min.js foi publicado junto com o dashboard.');
         return;
       }
@@ -4509,17 +5126,17 @@
         .filter(entry => !entry.dir && /\.(csv|xlsx|xls)$/i.test(entry.name));
       for (const entry of entries) {
         const data = await entry.async('arraybuffer');
-        importWorkbookRows(data, `${filename}/${entry.name}`, targetRows);
+        importWorkbookRows(data, `${filename}/${entry.name}`, targetRows, scan);
       }
       return;
     }
     if (!/\.(csv|xlsx|xls)$/i.test(filename)) return;
     const data = await file.arrayBuffer();
-    importWorkbookRows(data, filename, targetRows);
+    importWorkbookRows(data, filename, targetRows, scan);
   }
 
-  function importWorkbookRows(data, filename, targetRows) {
-    const workbook = XLSX.read(data, { type: 'array' });
+  function importWorkbookRows(data, filename, targetRows, scan = false) {
+    const workbook = scan ? readScanWorkbook(data, filename) : XLSX.read(data, { type: 'array' });
     workbook.SheetNames.forEach(sheetName => {
       const json = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
       json.forEach(row => targetRows.push({ ...row, __file: filename, __sheet: sheetName }));
@@ -4634,12 +5251,13 @@
         <td>${html(value(row, 'bairro'))}</td>
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
+        <td>${html(copiedTreatment(row))}</td>
       </tr>
     `;
     }).join('');
     const remaining = filteredRows.length - rows.length;
     els.modalSubtitle.textContent = `${number(filteredRows.length)} de ${number(state.currentRows.length)} pacotes encontrados${remaining > 0 ? `; mostrando ${number(rows.length)}` : ''}`;
-    const colspan = actionable || damageDetail ? 8 : 7;
+    const colspan = 8;
     const moreRow = remaining > 0
       ? `<tr><td colspan="${colspan}" class="modal-more-row"><button class="mini-button" type="button" data-modal-more>Carregar mais ${number(Math.min(300, remaining))} pacotes (${number(remaining)} restantes)</button></td></tr>`
       : '';
@@ -4648,11 +5266,7 @@
   }
 
   function renderModalHeader() {
-    if (isReceivedActionModal() || isDamageDetailModal()) {
-      els.modalHeader.innerHTML = '<th>Tracking</th><th>Status</th><th>CEP</th><th>Cidade</th><th>Bairro</th><th>Driver ID</th><th>Driver</th><th>Tratativa</th>';
-      return;
-    }
-    els.modalHeader.innerHTML = '<th>Tracking</th><th>Status</th><th>CEP</th><th>Cidade</th><th>Bairro</th><th>Driver ID</th><th>Driver</th>';
+    els.modalHeader.innerHTML = '<th>Tracking</th><th>Status</th><th>CEP</th><th>Cidade</th><th>Bairro</th><th>Driver ID</th><th>Driver</th><th>Tratativa</th>';
   }
 
   function isReceivedActionModal() {
@@ -4688,7 +5302,9 @@
     const baseLabel = isDamageRow(row)
       ? 'Avaria'
       : (isOtherStatus(baseKind) ? baseKind : (baseKind === 'SOC_LHTransported' ? 'SOC LH' : 'Received'));
-    const treatmentText = latestTreatmentOf(row, '') || (isAvulsoRow(row) ? 'AVULSO' : '');
+    const note = latestTreatmentOf(row, '');
+    const avulso = isAvulsoRow(row);
+    const treatmentText = note || (avulso ? 'AVULSO' : '');
     return `
       <tr>
         <td>${html(value(row, 'tracking'))}</td>
@@ -4704,6 +5320,7 @@
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
         <td>
+          ${avulso && note && low(note) !== 'avulso' ? '<small>AVULSO</small>' : ''}
           <textarea class="treatment-input" data-treatment-row="${html(row.__txfRowId || '')}" rows="2" placeholder="Descreva a tratativa realizada">${html(treatmentText)}</textarea>
         </td>
       </tr>
@@ -4737,14 +5354,16 @@
     if (!row) return;
     const nextTreatment = clean(text);
     if ((latestTreatmentOf(row, '')) === nextTreatment) return;
-    row.__txfTratativa = nextTreatment;
-    const key = trackingKey(value(row, 'tracking'));
-    if (row.__txfDamage && state.damageRegistry[key]) {
-      state.damageRegistry[key].treatment = row.__txfTratativa;
-    }
-    rememberTreatment(row, { forceTouch: true });
+    storeRowTreatment(row, nextTreatment);
     scheduleManagerSummaryRefresh(120);
     scheduleCloudSave(2500);
+  }
+
+  function storeRowTreatment(row, text, scanNotes) {
+    row.__txfTratativa = text;
+    const key = trackingKey(value(row, 'tracking'));
+    if (row.__txfDamage && state.damageRegistry[key]) state.damageRegistry[key].treatment = text;
+    rememberTreatment(row, { forceTouch: true, scanNotes });
   }
 
   function syncTreatmentUi(rowId) {
@@ -4797,9 +5416,14 @@
       value(row, 'bairro'),
       value(row, 'driverId'),
       value(row, 'driver'),
-      ...(includeTreatment ? [latestStatusActionOf(row), latestTreatmentOf(row, '') || (isAvulsoRow(row) ? 'AVULSO' : '')] : [])
+      ...(includeTreatment ? [latestStatusActionOf(row), copiedTreatment(row)] : [])
     ].join('\t')).join('\n');
     navigator.clipboard?.writeText(text);
+  }
+
+  function copiedTreatment(row) {
+    const note = latestTreatmentOf(row, '').replace(/[\r\n\t]+/g, ' | ');
+    return isAvulsoRow(row) && low(note) !== 'avulso' ? ['AVULSO', note].filter(Boolean).join(' | ') : note;
   }
 
   function downloadPending() {
@@ -5024,6 +5648,26 @@
     els.manualCepForm?.addEventListener('submit', addManualCepEntry);
     els.trackingLocationImportBtn?.addEventListener('click', () => els.trackingLocationFileInput?.click());
     els.trackingLocationFileInput?.addEventListener('change', event => handleTrackingLocationFile(event.target.files?.[0]));
+    els.scanImportBtn?.addEventListener('click', () => els.scanFileInput.click());
+    els.scanFileInput?.addEventListener('change', event => handleScanFile(event.target.files?.[0]));
+    els.scanRows?.addEventListener('toggle', expandScanReadings, true);
+    els.scanJsonDay?.addEventListener('change', event => describeScanJsonDay(event.target.value));
+    els.scanJsonApply?.addEventListener('click', () => confirmScanJsonDay(els.scanJsonDay.value));
+    els.scanJsonCancel?.addEventListener('click', () => { resetScanResult(); renderScanView(); });
+    els.scanFilter?.addEventListener('change', () => { scanPage = 0; renderScanView(); });
+    els.scanPrev?.addEventListener('click', () => { scanPage--; renderScanView(); });
+    els.scanNext?.addEventListener('click', () => { scanPage++; renderScanView(); });
+    els.activeScanSearch?.addEventListener('input', debounce(renderActiveScans, 140));
+    els.waitingScanSearch?.addEventListener('input', debounce(renderWaitingScans, 140));
+    els.waitingScanRows?.addEventListener('click', event => {
+      const button = event.target.closest('[data-cancel-scan]');
+      if (button) cancelWaitingScan(button.dataset.cancelScan);
+    });
+    els.activeScanRows?.addEventListener('click', event => {
+      const button = event.target.closest('[data-scan-br]');
+      if (button) removeScans(button.dataset.scanBr, button.dataset.scanNote);
+    });
+    els.clearScansBtn?.addEventListener('click', () => removeScans());
     els.routeDefaultBtn.addEventListener('click', () => {
       const cityGroups = groupedRouteStats(state.rows, row => value(row, 'city'));
       setRouteCities(routeCityDefaults(cityGroups));
