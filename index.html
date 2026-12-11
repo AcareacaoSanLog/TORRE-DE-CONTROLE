@@ -591,8 +591,8 @@
           </div>
           <p class="muted" id="scanMessage" role="status"></p>
           <div id="scanResults" class="hidden">
-            <label class="avulso-search"><span>Resultado</span><select id="scanFilter"><option value="">Todas as BRs</option><option value="pending">Somente pendências</option></select></label>
-            <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Status de origem</th><th>Operador</th><th>Resultado da conferência</th><th id="scanHistoryHead" class="hidden">Histórico do arquivo</th></tr></thead><tbody id="scanRows"></tbody></table></div>
+            <label class="avulso-search"><span>Resultado</span><select id="scanFilter"><option value="">Todas as BRs</option><option value="received">Received na expectativa</option><option value="pending">Somente pendências</option></select></label>
+            <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Status do arquivo</th><th>Bipador</th><th>Status na expectativa</th><th>Tratativa da expectativa</th><th>Resultado da conferência</th><th id="scanHistoryHead" class="hidden">Histórico do arquivo</th></tr></thead><tbody id="scanRows"></tbody></table></div>
             <div class="panel-head avulso-list-head">
               <small id="scanPage"></small>
               <div>
@@ -612,8 +612,8 @@
             <div><h3>Bipagens na expectativa atual</h3><small id="activeScanCount"></small></div>
             <button class="text-button danger" id="clearScansBtn" type="button" disabled><i data-lucide="list-minus"></i>Remover bipagens importadas</button>
           </div>
-          <label class="avulso-search"><span>Buscar BR ou operador</span><input id="activeScanSearch" type="search" autocomplete="off"></label>
-          <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Bipagem</th><th>Ação</th></tr></thead><tbody id="activeScanRows"></tbody></table></div>
+          <label class="avulso-search"><span>Buscar BR, status ou bipador</span><input id="activeScanSearch" type="search" autocomplete="off"></label>
+          <div class="table-wrap tall"><table><thead><tr><th>BR</th><th>Status na expectativa</th><th>Tratativa de bipagem</th><th>Ação</th></tr></thead><tbody id="activeScanRows"></tbody></table></div>
         </section>
       </section>
 
@@ -754,6 +754,6 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="app.js?v=bipagem-tratativa-resultado-20261211"></script>
+  <script src="app.js?v=bipagem-received-automatico-20261211"></script>
 </body>
 </html>

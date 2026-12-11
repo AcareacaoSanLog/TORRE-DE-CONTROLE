@@ -901,18 +901,19 @@
     const column = (...aliases) => findLocationColumn(headers, aliases);
     const br = column('SLS Tracking Number', 'BR', 'shipment_id', 'Tracking Number', 'tracking', 'código de rastreio');
     const route = routeScanSheet(sheet);
-    const error = column('Erro', 'Motivo do erro', 'Mensagem de erro', 'Erro de bipagem', 'Error', 'Error message');
+    const errorDescription = column('Descrição do erro', 'Motivo do erro', 'Motivo da falha', 'Mensagem de erro', 'Error message');
+    const error = column('Erro', 'Erro de bipagem', 'Error');
     const outcome = column('Resultado', 'Result');
+    const operator = column('Bipador') || column('Operador', 'Operator', 'Nome do operador');
     if (route) {
-      const operator = column('Operador'), ref = column('ID da ' + route), time = column('Horário');
+      const ref = column('ID da ' + route), time = column('Horário');
       return br && operator && ref && time ? {
         br, operator, route, ref, time, after: column('Evento posterior'), afterTime: column('Data e hora do evento'),
-        afterOperator: column('Operador do evento'), afterRef: column('ID da RT ou AT'), error, outcome
+        afterOperator: column('Operador do evento'), afterRef: column('ID da RT ou AT'), errorDescription, error, outcome
       } : null;
     }
     const status = column('Status', 'Shipment Status');
-    const operator = column('Bipador') || column('Operador', 'Operator', 'Nome do operador');
-    return br && status && operator ? { br, status, operator, error, outcome } : null;
+    return br && operator && (status || errorDescription || error || outcome) ? { br, status, operator, errorDescription, error, outcome } : null;
   }
 
   function routeScanTime(value, withDate = false) {
@@ -940,7 +941,7 @@
       if (!scans.has(br)) scans.set(br, { entries: new Map(), readings: [] });
       const group = scans.get(br);
       const optional = column => column ? clean(row[column]).replace(/\s+/g, ' ') : '';
-      const error = optional(cols.error), after = optional(cols.after), outcome = optional(cols.outcome);
+      const error = optional(cols.errorDescription) || optional(cols.error), after = optional(cols.after), outcome = optional(cols.outcome);
       const finding = [error && 'Erro informado: ' + error, after && 'Evento posterior: ' + after,
         outcome && 'Resultado: ' + outcome].filter(Boolean).join(' · ');
       // Later events describe the original scan; they are not new primary scans or status overrides.
@@ -962,7 +963,7 @@
       if (rows.some(row => routeScanSheet(row.__sheet))) {
         throw new Error('No rastreio SanLog, confira as colunas de BR, Operador, Horário e ID da AT ou ID da RT na aba correspondente.');
       }
-      throw new Error('Nenhuma aba com dados e as três colunas necessárias: BR (ou SLS Tracking Number), Status e Bipador (ou Operador).');
+      throw new Error('Confira as três colunas necessárias: BR (ou SLS Tracking Number), Bipador (ou Operador) e Status, Erro ou Resultado.');
     }
     const queue = todaysScanQueue();
     const day = reportDay || queue.day;
@@ -973,21 +974,22 @@
       const br = trackingLocationKey(raw(row, 'tracking'));
       if (br && scans.has(br)) expected.set(br, row);
     }
-    const items = [], pending = [];
+    const items = [], pending = [], received = [];
     let unchanged = 0, applied = 0, queued = 0, settled = 0, refreshed = 0;
     function classify(entry) {
       const { br, status, operator, route, ref } = entry;
       const row = expected.get(br);
+      const missingEvent = !status && !entry.findings.size;
       if (entry.conflict) {
         entry.result = 'Dados divergentes para a mesma BR';
         entry.operator = entry.status = '';
-      } else if (!status && !operator) entry.result = 'Status e bipador não informados';
+      } else if (missingEvent && !operator) entry.result = 'Status e bipador não informados';
       else if (!operator) entry.result = 'Bipador não informado';
-      else if (!status) entry.result = 'Status não informado';
+      else if (missingEvent) entry.result = 'Status não informado';
       else if (route && !ref) entry.result = `ID da ${route} não informado`;
       else if (!row && !canQueue) entry.result = sameExpectation ? 'Fora da expectativa desse dia' : 'Consulta: outra data';
       else {
-        const note = route ? `Bipado por ${operator} na ${route} ${ref}: ${status}` : `Bipado por ${operator}: ${status}`;
+        const note = route ? `Bipado por ${operator} na ${route} ${ref}: ${status}` : `Bipado por ${operator}: ${status || 'Conferência de bipagem'}`;
         const key = scanQueueKey(br, note);
         const previous = canQueue ? queue.entries.get(key) : null;
         const detail = [...entry.findings].sort().join(' / ') || (!previous?.closed && previous?.detail) || '';
@@ -1010,7 +1012,7 @@
         }
         if (row && previous && !previous.closed) { previous.closed = true; settled++; }
       }
-      return Boolean(entry.conflict || !status || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
+      return Boolean(entry.conflict || missingEvent || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
     }
     let hasReadings = false;
     for (const [br, group] of scans) {
@@ -1022,11 +1024,23 @@
       }
       const joined = field => [...new Set(entries.map(e => e[field]).filter(Boolean))].join(' / ');
       const item = entries.length === 1 ? entries[0] : { br, status: joined('status'), operator: joined('operator'), result: joined('result') };
+      const row = expected.get(br);
+      if (row) {
+        item.expectationStatus = statusOf(row);
+        item.treatment = copiedTreatment(row);
+        if (isReceived(item.expectationStatus)) received.push(item);
+      }
       if (group.readings.length) { item.readings = group.readings; hasReadings = true; }
       items.push(item);
       if (needsReview) pending.push(item);
     }
-    return { items, pending, applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
+    return { items, pending, received, applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
+  }
+
+  function visibleScanReportItems() {
+    if (els.scanFilter.value === 'pending') return scanReport.pending;
+    if (els.scanFilter.value === 'received') return scanReport.received;
+    return scanReport.items;
   }
 
   function renderScanView() {
@@ -1038,7 +1052,7 @@
       ? `${number(state.rows.length)} pacotes na expectativa atual.` : 'Sem expectativa carregada. As bipagens válidas ficarão aguardando a importação de hoje.');
     els.scanResults.classList.toggle('hidden', !scanReport);
     if (!scanReport) return;
-    const items = els.scanFilter.value === 'pending' ? scanReport.pending : scanReport.items;
+    const items = visibleScanReportItems();
     const pages = Math.max(1, Math.ceil(items.length / 100));
     scanPage = Math.max(0, Math.min(scanPage, pages - 1));
     els.scanPage.textContent = `${number(items.length)} BRs · Página ${scanPage + 1} de ${pages}`;
@@ -1049,14 +1063,14 @@
     els.scanRows.innerHTML = items.slice(scanPage * 100, (scanPage + 1) * 100).map((item, i) => {
       const count = item.readings?.length || 0;
       const history = count ? `<details data-scan-index="${scanPage * 100 + i}"><summary>${number(count)} ${plural(count, 'leitura', 'leituras')}</summary></details>` : '';
-      return `<tr><td>${html(item.br)}</td><td>${html(item.status)}</td><td>${html(item.operator)}</td><td>${html(item.result)}</td>${showHistory ? '<td>' + history + '</td>' : ''}</tr>`;
-    }).join('') || `<tr><td colspan="${showHistory ? 5 : 4}">Nenhuma BR nesta lista.</td></tr>`;
+      return `<tr><td>${html(item.br)}</td><td>${html(item.status)}</td><td>${html(item.operator)}</td><td>${item.expectationStatus ? statusPill(item.expectationStatus) : ''}</td><td>${html(item.treatment || '')}</td><td>${html(item.result)}</td>${showHistory ? '<td>' + history + '</td>' : ''}</tr>`;
+    }).join('') || `<tr><td colspan="${showHistory ? 7 : 6}">Nenhuma BR nesta lista.</td></tr>`;
   }
 
   function expandScanReadings(event) {
     const details = event.target;
     if (!details.open || !details.matches('details[data-scan-index]') || details.childElementCount !== 1 || !scanReport) return;
-    const items = els.scanFilter.value === 'pending' ? scanReport.pending : scanReport.items;
+    const items = visibleScanReportItems();
     const readings = items[Number(details.dataset.scanIndex)]?.readings || [];
     details.insertAdjacentHTML('beforeend', '<ol>' + readings.map(r => {
       const primary = [r.time, r.route + ' ' + (r.ref || '(sem ID)'), r.operator].filter(Boolean).join(' · ');
@@ -1111,15 +1125,18 @@
     if (!els.activeScanRows) return;
     const items = activeScans();
     const query = low(els.activeScanSearch.value);
-    const visible = query ? items.filter(i => low(i.key).includes(query) || low(i.line).includes(query)) : items;
+    const visible = query ? items.filter(i => {
+      const status = statusOf(i.row);
+      return low(i.key).includes(query) || low(i.line).includes(query) || low(statusConfig[status]?.label || status).includes(query);
+    }) : items;
     const limit = 100;
     els.activeScanCount.textContent = visible.length > limit
       ? `Exibindo ${limit} de ${number(visible.length)} bipagens. Refine a busca.`
       : `${number(visible.length)} ${plural(visible.length, 'bipagem', 'bipagens')}${query ? ' na busca' : ' na expectativa'}.`;
     els.clearScansBtn.disabled = importInProgress || !items.some(i => i.verified);
     els.activeScanRows.innerHTML = visible.slice(0, limit).map(i =>
-      `<tr><td>${html(i.key)}</td><td>${html(i.line)}</td><td><button type="button" class="mini-button danger" data-scan-br="${html(i.key)}" data-scan-note="${html(i.line)}"${importInProgress ? ' disabled' : ''}>${i.verified ? 'Remover' : 'Revisar anotação'}</button></td></tr>`
-    ).join('') || '<tr><td colspan="3">Nenhuma bipagem encontrada.</td></tr>';
+      `<tr><td>${html(i.key)}</td><td>${statusPill(statusOf(i.row))}</td><td>${html(i.line)}</td><td><button type="button" class="mini-button danger" data-scan-br="${html(i.key)}" data-scan-note="${html(i.line)}"${importInProgress ? ' disabled' : ''}>${i.verified ? 'Remover' : 'Revisar anotação'}</button></td></tr>`
+    ).join('') || '<tr><td colspan="4">Nenhuma bipagem encontrada.</td></tr>';
   }
 
   function removeScans(br = '', note = '') {
@@ -1161,6 +1178,7 @@
     scanMessage = readOnly
       ? `${label}: somente consulta. Nenhuma tratativa ou pendência de hoje foi alterada. ${number(pending.length)} BR(s) para revisar.`
       : `${label}: ${number(applied)} tratativa(s) registrada(s), ${number(unchanged)} já registrada(s), ${number(pending.length)} BR(s) com pendência.`;
+    if (!readOnly) scanMessage += ` BRs do arquivo em Received na expectativa: ${number(scanReport.received.length)}.`;
     if (scanReport.hasReadings) {
       const traced = scanReport.items.filter(i => i.readings);
       scanMessage += ` Histórico do rastreio: ${number(traced.reduce((n, i) => n + i.readings.length, 0))} leituras em ${number(traced.length)} BRs.`;
@@ -1178,7 +1196,7 @@
     }
   }
 
-  function stageDatedScans(rows, name, dayForRow) {
+  function stageDatedScans(rows, name, dayForRow, canAutoApply = () => true) {
     const days = new Map();
     let invalidDates = 0;
     for (const row of rows) {
@@ -1189,6 +1207,10 @@
     }
     if (!days.size) throw new Error('O relatório não contém leituras com data válida.');
     const dates = [...days.keys()].sort().reverse();
+    if (!invalidDates && dates.length === 1 && dates[0] === todaysScanQueue().day && canAutoApply()) {
+      finishScanImport(days.get(dates[0]), name, dates[0]);
+      return;
+    }
     const selected = [todaysScanQueue().day, trackingDay(state.importedAt)].find(date => days.has(date)) || dates[0];
     scanJsonDraft = { name, days, invalidDates, owner: verifiedOwner, importId: state.importId };
     if (els.scanJsonDay) {
@@ -1204,17 +1226,19 @@
 
   function stageRouteWorkbook(rows, name) {
     const fileDays = new Map(), today = todaysScanQueue().day;
+    let allDated = true;
     stageDatedScans(rows, name, row => {
       const source = row.__file || name;
       if (!fileDays.has(source)) {
         const basename = source.split(/[\\/]/).pop();
         const date = basename.match(/(?:^|\D)(\d{4}-\d{2}-\d{2})(?!\d)/)?.[1];
         const ms = date && Date.parse(date + 'T00:00:00Z');
+        if (!date) allDated = false;
         // The time of a subsequent event is not the date of the original scan.
         fileDays.set(source, !date ? today : Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date ? date : '');
       }
       return fileDays.get(source);
-    });
+    }, () => allDated);
   }
 
   function describeScanJsonDay(day) {
