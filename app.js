@@ -845,22 +845,40 @@
     }
   }
 
-  function appendScanNote(row, note, detail = '') {
+  function appendScanNote(row, note, detail = '', legacyNotes = []) {
     const previous = latestTreatmentOf(row, '');
     const lines = previous ? previous.split(/\r?\n/) : [];
     const records = [...(treatmentRecordForRow(row)?.scanNotes || [])];
+    // Replace only original import lines for this BR and scan, never edited notes.
+    let migrated = false;
+    for (const legacy of legacyNotes) {
+      const index = records.findIndex(item => low(managedScanBase(item)) === low(legacy));
+      if (index < 0) continue;
+      const oldLine = lines.lastIndexOf(managedScanText(records[index]));
+      if (oldLine < 0) continue;
+      if (!detail && lines[oldLine].includes(' | ')) detail = lines[oldLine].split(' | ').slice(1).join(' | ');
+      lines.splice(oldLine, 1);
+      records.splice(index, 1);
+      migrated = true;
+    }
     const text = scanLine(note, detail);
     const recordIndex = records.findIndex(item => low(managedScanBase(item)) === low(note));
     const lineIndex = recordIndex < 0 ? -1 : lines.lastIndexOf(managedScanText(records[recordIndex]));
     if (lineIndex >= 0) {
-      if (!detail || low(lines[lineIndex]) === low(text)) return false;
-      lines[lineIndex] = text;
-      records[recordIndex] = { base: note, text };
-    } else {
-      if (lines.some(line => low(line) === low(text))) return false;
-      lines.push(text);
+      if (detail && low(lines[lineIndex]) !== low(text)) {
+        lines[lineIndex] = text;
+        records[recordIndex] = { base: note, text };
+      } else if (!migrated) return false;
+    } else if (!lines.some(line => low(line) === low(text))) {
+      // Keep timed scans ordered even when an earlier batch arrives later.
+      const clock = base => base.match(/ às (\d{2}:\d{2}:\d{2}): /)?.[1];
+      const time = clock(note);
+      const later = time && records.find(item => clock(managedScanBase(item)) > time);
+      const index = later ? lines.findIndex(line => records.some(item =>
+        managedScanText(item) === line && clock(managedScanBase(item)) > time)) : -1;
+      lines.splice(index < 0 ? lines.length : index, 0, text);
       records.push(detail ? { base: note, text } : note);
-    }
+    } else if (!migrated) return false;
     storeRowTreatment(row, lines.join('\n'), records);
     return true;
   }
@@ -910,19 +928,20 @@
     const error = column('Erro', 'Erro de bipagem', 'Error');
     const outcome = column('Resultado', 'Result');
     const operator = column('Operador', 'Operator', 'Nome do operador');
+    const time = column('Horário', 'Hora', 'Data/Hora', 'Hora da bipagem', 'Time');
     if (sanlogEventSheet(sheet, headers)) {
-      return { br, operator, status: column('Status') || column('Evento'), errorDescription, error, outcome,
+      return { br, operator, time, status: column('Status') || column('Evento'), errorDescription, error, outcome,
         message: column('Mensagem'), reply: column('Retorno da SPX'), events: true };
     }
     if (route) {
-      const ref = column('ID da ' + route), time = column('Horário');
+      const ref = column('ID da ' + route);
       return br && operator && ref && time ? {
         br, operator, route, ref, time, after: column('Evento posterior'), afterTime: column('Data e hora do evento'),
         afterOperator: column('Operador do evento'), afterRef: column('ID da RT ou AT'), errorDescription, error, outcome
       } : null;
     }
     const status = column('Status', 'Shipment Status');
-    return br && operator && (status || errorDescription || error || outcome) ? { br, status, operator, errorDescription, error, outcome } : null;
+    return br && operator && (status || errorDescription || error || outcome) ? { br, status, operator, time, errorDescription, error, outcome } : null;
   }
 
   function routeScanTime(value, withDate = false) {
@@ -962,13 +981,18 @@
           afterRef: optional(cols.afterRef), outcome
         });
       }
-      const key = cols.route ? JSON.stringify([cols.route, low(ref)]) : cols.events
-        ? JSON.stringify(['evento', low(status)]) : 'status';
+      const clock = cols.time && routeScanTime(row[cols.time]).match(/(?:^|[ T])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=$|[.\s])/);
+      const time = clock ? clock[1].padStart(2, '0') + ':' + clock[2] + ':' + (clock[3] || '00') : '';
+      const key = JSON.stringify([cols.route, low(ref), low(operator), time, low(status)]);
       const prior = group.entries.get(key);
-      if (!prior) group.entries.set(key, { br, status, operator, route: cols.route, ref, conflict: false, findings: new Set() });
-      else if (low(prior.status) === low(status) && low(prior.operator) === low(operator)) duplicates++;
-      else prior.conflict = true;
+      if (!prior) group.entries.set(key, { br, status, operator, time, route: cols.route, ref, findings: new Set() });
+      else if (!finding || prior.findings.has(finding)) duplicates++;
       if (finding) group.entries.get(key).findings.add(finding);
+      const device = optional('Bipador');
+      if (/^Bipador\s+\d+\s+\(BIP-[A-Z0-9-]+\)$/i.test(device) && low(device) !== low(operator)) {
+        const entry = group.entries.get(key);
+        (entry.devices ??= new Set()).add(device);
+      }
     }
     if (layouts.size === ignoredSheets) {
       if (rows.some(row => routeScanSheet(row.__sheet))) {
@@ -988,19 +1012,25 @@
     const items = [], pending = [], received = [];
     let unchanged = 0, applied = 0, queued = 0, settled = 0, refreshed = 0;
     function classify(entry) {
-      const { br, status, operator, route, ref } = entry;
+      const { br, status, operator, time, route, ref } = entry;
       const row = expected.get(br);
       const missingEvent = !status && !entry.findings.size;
-      if (entry.conflict) {
-        entry.result = 'Dados divergentes para a mesma BR';
-        entry.operator = entry.status = '';
-      } else if (missingEvent && !operator) entry.result = 'Status e operador não informados';
+      if (missingEvent && !operator) entry.result = 'Status e operador não informados';
       else if (!operator) entry.result = 'Operador não informado';
       else if (missingEvent) entry.result = 'Status não informado';
       else if (route && !ref) entry.result = `ID da ${route} não informado`;
       else if (!row && !canQueue) entry.result = sameExpectation ? 'Fora da expectativa desse dia' : 'Consulta: outra data';
       else {
-        const note = route ? `Bipado por ${operator} na ${route} ${ref}: ${status}` : `Bipado por ${operator}: ${status || 'Conferência de bipagem'}`;
+        const prefix = 'Bipado por ' + operator + (route ? ` na ${route} ${ref}` : '');
+        const event = ': ' + (status || 'Conferência de bipagem');
+        const suffix = (route ? ` na ${route} ${ref}` : '') + event;
+        const note = prefix + (time ? ' às ' + time : '') + event;
+        const legacyNotes = Array.from(entry.devices || [], device => 'Bipado por ' + device + suffix);
+        if (time) legacyNotes.push(prefix + event);
+        if (canQueue) for (const legacy of legacyNotes) {
+          const old = queue.entries.get(scanQueueKey(br, legacy));
+          if (old && !old.closed) { old.closed = true; settled++; }
+        }
         const key = scanQueueKey(br, note);
         const previous = canQueue ? queue.entries.get(key) : null;
         const detail = [...entry.findings].sort().join(' / ') || (!previous?.closed && previous?.detail) || '';
@@ -1014,7 +1044,7 @@
             refreshed++;
           }
           entry.result = previous?.closed ? 'Leitura já encerrada neste dia' : 'Aguardando BR na expectativa do dia';
-        } else if (appendScanNote(row, note, detail)) {
+        } else if (appendScanNote(row, note, detail, legacyNotes)) {
           applied++;
           entry.result = 'Tratativa registrada';
         } else {
@@ -1023,15 +1053,16 @@
         }
         if (row && previous && !previous.closed) { previous.closed = true; settled++; }
       }
-      return Boolean(entry.conflict || missingEvent || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
+      return Boolean(missingEvent || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
     }
     let hasReadings = false;
     for (const [br, group] of scans) {
-      const entries = [...group.entries.values()];
+      const entries = [...group.entries.values()].sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
       let needsReview = false;
       for (const entry of entries) {
         if (classify(entry)) needsReview = true;
         delete entry.findings;
+        delete entry.devices;
       }
       const joined = field => [...new Set(entries.map(e => e[field]).filter(Boolean))].join(' / ');
       const item = entries.length === 1 ? entries[0] : { br, status: joined('status'), operator: joined('operator'), result: joined('result') };
@@ -4914,6 +4945,7 @@
       const ms = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day + 'T00:00:00Z') : NaN;
       const valid = Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
       const row = { BR: field(event.code), Status: field(event.status), Operador: field(event.operador) || field(event.operator), diaRelatorio: valid ? day : '' };
+      if (field(event.time)) { row.Horário = field(event.time); optionalHeaders.add('Horário'); }
       const error = field(event.motivoErro) || field(event.erro), result = field(event.resultado);
       if (error) { row.Erro = error; optionalHeaders.add('Erro'); }
       if (result) { row.Resultado = result; optionalHeaders.add('Resultado'); }
@@ -5368,7 +5400,7 @@
         <td>${html(value(row, 'driver'))}</td>
         <td>
           ${avulso && note && low(note) !== 'avulso' ? '<small>AVULSO</small>' : ''}
-          <textarea class="treatment-input" data-treatment-row="${html(row.__txfRowId || '')}" rows="2" placeholder="Descreva a tratativa realizada">${html(treatmentText)}</textarea>
+          <textarea class="treatment-input" data-treatment-row="${html(row.__txfRowId || '')}" rows="${Math.min(12, treatmentText.split('\n').length * 2)}" placeholder="Descreva a tratativa realizada">${html(treatmentText)}</textarea>
         </td>
       </tr>
     `;
