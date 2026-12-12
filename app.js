@@ -1009,7 +1009,7 @@
       const br = trackingLocationKey(raw(row, 'tracking'));
       if (br && scans.has(br)) expected.set(br, row);
     }
-    const items = [], pending = [], received = [];
+    const items = [], pending = [], byStatus = new Map();
     let unchanged = 0, applied = 0, queued = 0, settled = 0, refreshed = 0;
     function classify(entry) {
       const { br, status, operator, time, route, ref } = entry;
@@ -1070,18 +1070,20 @@
       if (row) {
         item.expectationStatus = statusOf(row);
         item.treatment = copiedTreatment(row);
-        if (isReceived(item.expectationStatus)) received.push(item);
+        const status = isReceived(item.expectationStatus) ? 'Hub_Received' : item.expectationStatus;
+        if (!byStatus.has(status)) byStatus.set(status, []);
+        byStatus.get(status).push(item);
       }
       if (group.readings.length) { item.readings = group.readings; hasReadings = true; }
       items.push(item);
       if (needsReview) pending.push(item);
     }
-    return { items, pending, received, applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
+    return { items, pending, byStatus, received: byStatus.get('Hub_Received') || [], applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
   }
 
   function visibleScanReportItems() {
     if (els.scanFilter.value === 'pending') return scanReport.pending;
-    if (els.scanFilter.value === 'received') return scanReport.received;
+    if (els.scanFilter.value) return scanReport.byStatus.get(els.scanFilter.value) || [];
     return scanReport.items;
   }
 
@@ -1220,7 +1222,15 @@
     scanMessage = readOnly
       ? `${label}: somente consulta. Nenhuma tratativa ou pendência de hoje foi alterada. ${number(pending.length)} BR(s) para revisar.`
       : `${label}: ${number(applied)} tratativa(s) registrada(s), ${number(unchanged)} já registrada(s), ${number(pending.length)} BR(s) com pendência.`;
-    if (!readOnly) scanMessage += ` BRs do arquivo em Received na expectativa: ${number(scanReport.received.length)}.`;
+    const matched = [...scanReport.byStatus.values()].reduce((sum, group) => sum + group.length, 0);
+    if (!readOnly) scanMessage += ` BRs do arquivo encontradas na expectativa: ${number(matched)} de ${number(scanReport.items.length)}.`;
+    if (els.scanFilter) {
+      const statuses = new Set(['Hub_Received', 'SOC_LHTransported', ...scanReport.byStatus.keys()]);
+      els.scanFilter.replaceChildren(new Option('Todas as BRs', ''), new Option('Somente pendências', 'pending'),
+        ...Array.from(statuses, status => new Option(
+          `${statusConfig[status]?.label || status} na expectativa (${number(scanReport.byStatus.get(status)?.length || 0)})`, status
+        )));
+    }
     if (scanReport.hasReadings) {
       const traced = scanReport.items.filter(i => i.readings);
       scanMessage += ` Histórico do rastreio: ${number(traced.reduce((n, i) => n + i.readings.length, 0))} leituras em ${number(traced.length)} BRs.`;
