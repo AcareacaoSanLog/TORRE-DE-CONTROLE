@@ -5381,9 +5381,7 @@
     const baseLabel = isDamageRow(row)
       ? 'Avaria'
       : (isOtherStatus(baseKind) ? baseKind : (baseKind === 'SOC_LHTransported' ? 'SOC LH' : 'Received'));
-    const note = latestTreatmentOf(row, '');
-    const avulso = isAvulsoRow(row);
-    const treatmentText = note || (avulso ? 'AVULSO' : '');
+    const treatmentText = displayedTreatment(row);
     return `
       <tr>
         <td>${html(value(row, 'tracking'))}</td>
@@ -5399,7 +5397,6 @@
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
         <td>
-          ${avulso && note && low(note) !== 'avulso' ? '<small>AVULSO</small>' : ''}
           <textarea class="treatment-input" data-treatment-row="${html(row.__txfRowId || '')}" rows="${Math.min(12, treatmentText.split('\n').length * 2)}" placeholder="Descreva a tratativa realizada">${html(treatmentText)}</textarea>
         </td>
       </tr>
@@ -5428,10 +5425,20 @@
     }
   }
 
+  // AVULSO belongs to the registry, not to the editable notes or scan history.
+  function withoutAvulsoLabel(text) {
+    return text.replace(/^AVULSO[ \t]*(?:\r?\n|$)/i, '');
+  }
+
+  function displayedTreatment(row) {
+    const note = latestTreatmentOf(row, '');
+    return isAvulsoRow(row) ? ['AVULSO', withoutAvulsoLabel(note)].filter(Boolean).join('\n') : note;
+  }
+
   function updateTreatment(rowId, text) {
     const row = state.rows.find(item => item.__txfRowId === rowId);
     if (!row) return;
-    const nextTreatment = clean(text);
+    const nextTreatment = clean(isAvulsoRow(row) ? withoutAvulsoLabel(text) : text);
     if ((latestTreatmentOf(row, '')) === nextTreatment) return;
     storeRowTreatment(row, nextTreatment);
     scheduleManagerSummaryRefresh(120);
@@ -5501,8 +5508,7 @@
   }
 
   function copiedTreatment(row) {
-    const note = latestTreatmentOf(row, '').replace(/[\r\n\t]+/g, ' | ');
-    return isAvulsoRow(row) && low(note) !== 'avulso' ? ['AVULSO', note].filter(Boolean).join(' | ') : note;
+    return displayedTreatment(row).replace(/[\r\n\t]+/g, ' | ');
   }
 
   function downloadPending() {
@@ -5708,6 +5714,8 @@
     document.body.addEventListener('focusout', event => {
       const treatmentInput = event.target.closest('[data-treatment-row]');
       if (!treatmentInput) return;
+      const row = state.rows.find(item => item.__txfRowId === treatmentInput.dataset.treatmentRow);
+      if (row && isAvulsoRow(row)) treatmentInput.value = displayedTreatment(row);
       syncTreatmentUi(treatmentInput.dataset.treatmentRow);
       refreshManagerSummaryNow();
       if (state.rows.length) scheduleCloudSave(400, { markDirty: false });
