@@ -1,40 +1,38 @@
 (function () {
   const cepMap = window.TXF_CEP_MAP || {};
-  const driverDb = window.TXF_DRIVER_DB || { byId: {}, byName: {} };
-  const manualDriverCorrections = {};
-  const supabaseConfig = window.TXF_SUPABASE_CONFIG || {};
-  const SUPABASE_URL = String(supabaseConfig.url || '').trim();
-  const SUPABASE_KEY = String(supabaseConfig.key || '').trim();
-  const CLOUD_STATE_ENABLED = supabaseConfig.enableCloudState === true;
+  let driverDb = { byId: {}, byName: {} };
+  let directoryOwner = '';
+  let authRevision = 0;
+  let verifiedOwner = '';
+  const SUPABASE_URL = 'https://ionlbxgwaqyracpztoiv.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_5W-VMD2kk7OmRP1vpEYJ4g_TZCUB93g';
   const CLOUD_TABLE = 'dashboard_state';
   const CLOUD_ID = 'torre-controle-txf-latest';
-  const supabaseClient = SUPABASE_URL && SUPABASE_KEY && window.supabase?.createClient
-    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: true
-      }
-    })
-    : null;
+  const supabaseClient = window.supabase?.createClient?.(SUPABASE_URL, SUPABASE_KEY) || null;
   let currentSession = null;
   let appStarted = false;
   let cloudSaveTimer = null;
   let cloudSaveInProgress = false;
   let cloudSavePending = false;
-  let saveSession = 0;
+  let cloudRetryAttempt = 0;
+  let lastCloudSaveError = '';
   let cloudLoadInProgress = false;
   let localEditVersion = 0;
   let lastCloudSavedVersion = 0;
   let importInProgress = false;
+  let scanReport = null;
+  let scanJsonDraft = null;
+  let dailyScanQueue = null;
+  let scanPage = 0;
+  let scanMessage = '';
+  let trackingLocationDbPromise = null;
+  let trackingLocationLoadPromise = null;
+  let cachedTrackingMap = null;
   let iconRefreshFrame = null;
   let textRepairPerformed = false;
   let managerRefreshTimer = null;
-  let authEventsBound = false;
   const ACTIVE_VIEW_KEY = 'txf-plus-active-view-v2';
-  const LOCAL_STATE_KEY = 'txf-lh-offline-state-v1';
-  const LOCAL_DB_NAME = 'txf-lh-offline-db-v1';
-  const LOCAL_DB_STORE = 'state';
+  const CLOUD_SAVE_RETRY_DELAYS = [2000, 5000, 12000];
 
   const state = {
     rows: [],
@@ -44,6 +42,8 @@
     currentRows: [],
     currentFilter: null,
     modalVisibleRows: [],
+    modalRenderLimit: 300,
+    modalRenderSignature: '',
     modalFilters: {
       search: '',
       status: '',
@@ -59,13 +59,17 @@
     actionPlanText: '',
     history: [],
     damageRegistry: {},
+    avulsoRegistry: {},
     treatmentRegistry: {},
     manualCepRegistry: {},
+    trackingLocationRegistry: {},
+    trackingMapUpdatedAt: '',
     routeCity: '',
     routeCities: [],
     routeViewMode: 'grid',
     routeSelectionTouched: false,
     importId: '',
+    importedAt: '',
     importFiles: [],
     filters: {
       status: '',
@@ -75,7 +79,6 @@
     },
     receivedMonitor: {
       city: '',
-      cities: [],
       bairro: '',
       sort: 'desc',
       search: ''
@@ -88,15 +91,9 @@
     },
     socLhMonitor: {
       city: '',
-      cities: [],
       bairro: '',
       sort: 'desc',
       search: ''
-    },
-    lhTable: {
-      cities: [],
-      bairros: [],
-      status: 'all'
     },
     onHoldMonitor: {
       city: '',
@@ -115,7 +112,6 @@
     fileInput: document.getElementById('fileInput'),
     dropZone: document.getElementById('dropZone'),
     columnBadge: document.getElementById('columnBadge'),
-    statusBadge: document.getElementById('statusBadge'),
     columnMapper: document.getElementById('columnMapper'),
     columnQuality: document.getElementById('columnQuality'),
     previewRows: document.getElementById('previewRows'),
@@ -173,11 +169,18 @@
     damageBairroPreview: document.getElementById('damageBairroPreview'),
     damageStats: document.getElementById('damageStats'),
     damageTable: document.getElementById('damageTable'),
-    statusOverview: document.getElementById('statusOverview'),
-    statusCityTable: document.getElementById('statusCityTable'),
-    statusCityFooter: document.getElementById('statusCityFooter'),
-    statusSocCities: document.getElementById('statusSocCities'),
-    statusReceivedCities: document.getElementById('statusReceivedCities'),
+    avulsoForm: document.getElementById('avulsoForm'),
+    removeAvulsosBtn: document.getElementById('removeAvulsosBtn'),
+    removeAllAvulsosBtn: document.getElementById('removeAllAvulsosBtn'),
+    avulsoTracking: document.getElementById('avulsoTracking'),
+    avulsoBulkTrackings: document.getElementById('avulsoBulkTrackings'),
+    avulsoCepPreview: document.getElementById('avulsoCepPreview'),
+    avulsoCityPreview: document.getElementById('avulsoCityPreview'),
+    avulsoBairroPreview: document.getElementById('avulsoBairroPreview'),
+    avulsoMessage: document.getElementById('avulsoMessage'),
+    avulsoCount: document.getElementById('avulsoCount'),
+    avulsoSearch: document.getElementById('avulsoSearch'),
+    avulsoTable: document.getElementById('avulsoTable'),
     routeCitySelect: document.getElementById('routeCitySelect'),
     routeCityChecklist: document.getElementById('routeCityChecklist'),
     routeDefaultBtn: document.getElementById('routeDefaultBtn'),
@@ -188,16 +191,6 @@
     routeSelectedCities: document.getElementById('routeSelectedCities'),
     routeCityTable: document.getElementById('routeCityTable'),
     copyRouteBtn: document.getElementById('copyRouteBtn'),
-    lhTableView: document.getElementById('lh-table'),
-    lhCityFilter: document.getElementById('lhCityFilter'),
-    lhBairroFilterField: document.getElementById('lhBairroFilterField'),
-    lhBairroFilter: document.getElementById('lhBairroFilter'),
-    lhCardsTitle: document.getElementById('lhCardsTitle'),
-    lhStatusFilter: document.getElementById('lhStatusFilter'),
-    lhSummary: document.getElementById('lhSummary'),
-    lhCityCards: document.getElementById('lhCityCards'),
-    lhCityTable: document.getElementById('lhCityTable'),
-    lhCityFooter: document.getElementById('lhCityFooter'),
     cityTable: document.getElementById('cityTable'),
     manualCepForm: document.getElementById('manualCepForm'),
     manualCepInput: document.getElementById('manualCepInput'),
@@ -206,6 +199,30 @@
     manualCepMessage: document.getElementById('manualCepMessage'),
     manualCepCount: document.getElementById('manualCepCount'),
     manualCepTable: document.getElementById('manualCepTable'),
+    trackingLocationFileInput: document.getElementById('trackingLocationFileInput'),
+    trackingLocationImportBtn: document.getElementById('trackingLocationImportBtn'),
+    trackingLocationMessage: document.getElementById('trackingLocationMessage'),
+    trackingLocationCount: document.getElementById('trackingLocationCount'),
+    scanImportBtn: document.getElementById('scanImportBtn'),
+    scanFileInput: document.getElementById('scanFileInput'),
+    scanJsonControls: document.getElementById('scanJsonControls'),
+    scanJsonDay: document.getElementById('scanJsonDay'),
+    scanJsonApply: document.getElementById('scanJsonApply'),
+    scanJsonCancel: document.getElementById('scanJsonCancel'),
+    scanMessage: document.getElementById('scanMessage'),
+    scanResults: document.getElementById('scanResults'),
+    scanRows: document.getElementById('scanRows'),
+    scanFilter: document.getElementById('scanFilter'),
+    scanPage: document.getElementById('scanPage'),
+    scanPrev: document.getElementById('scanPrev'),
+    scanNext: document.getElementById('scanNext'),
+    activeScanCount: document.getElementById('activeScanCount'),
+    activeScanRows: document.getElementById('activeScanRows'),
+    activeScanSearch: document.getElementById('activeScanSearch'),
+    waitingScanCount: document.getElementById('waitingScanCount'),
+    waitingScanRows: document.getElementById('waitingScanRows'),
+    waitingScanSearch: document.getElementById('waitingScanSearch'),
+    clearScansBtn: document.getElementById('clearScansBtn'),
     driverTable: document.getElementById('driverTable'),
     searchInput: document.getElementById('searchInput'),
     searchResults: document.getElementById('searchResults'),
@@ -244,8 +261,6 @@
     qualityOverview: document.getElementById('qualityOverview'),
     qualityIssueList: document.getElementById('qualityIssueList'),
     exportIssuesBtn: document.getElementById('exportIssuesBtn'),
-    statusToggle: document.getElementById('statusToggle'),
-    statusMenu: document.getElementById('statusMenu'),
     toolsToggle: document.getElementById('toolsToggle'),
     toolsMenu: document.getElementById('toolsMenu'),
     monitorToggle: document.getElementById('monitorToggle'),
@@ -265,16 +280,21 @@
 
   const HISTORY_KEY = 'txf-plus-import-history-v1';
   const MANUAL_CEP_KEY = 'txf-plus-manual-cep-registry-v1';
+  const AVULSO_KEY = 'txf-plus-avulso-registry-v1';
+  const TRACKING_LOCATION_KEY = 'txf-plus-tracking-location-registry-v1';
+  const TRACKING_LOCATION_DB_NAME = 'txf-plus-local-data-v1';
+  const TRACKING_LOCATION_STORE = 'registries';
+  const TRACKING_LOCATION_DB_KEY = 'tracking-location-registry';
 
   const HISTORY_LIMIT = 120;
 
   const columnHints = {
     status: ['status', 'shipment status', 'current status', 'delivery status', 'station status'],
-    city: ['cidade', 'city', 'buyer city', 'receiver city', 'recipient city'],
+    city: ['cidade', 'city', 'buyer city', 'buyer_address_city_name', 'receiver city', 'recipient city'],
     bairro: ['bairro', 'district', 'neighborhood', 'receiver district', 'recipient district'],
     driverId: ['driver id', 'driver_id', 'driverid', 'id driver', 'id motorista', 'motorista id'],
     driver: ['driver name', 'nome do motorista', 'motorista', 'driver'],
-    tracking: ['sls tracking', 'tracking', 'rastreio', 'awb', 'br', 'order id', 'shipment id'],
+    tracking: ['sls tracking', 'tracking', 'rastreio', 'awb', 'br', 'order id', 'shipment id', 'shipment_id'],
     cep: ['zipcode name', 'zipcode', 'zip code', 'cep', 'postal code', 'coluna 1']
   };
 
@@ -302,11 +322,10 @@
     Delivering: { label: 'Delivering', className: 'st-delivering', tone: 'normal' },
     Hub_Received: { label: 'Received', className: 'st-received', tone: 'high' },
     Return_Hub_Received: { label: 'Received retorno', className: 'st-received', tone: 'high' },
-    Hub_Assigned: { label: 'Assigned', className: 'st-assigned', tone: 'normal' },
-    Hub_Assigning: { label: 'Assigning', className: 'st-assigned', tone: 'normal' },
+    Hub_Assigned: { label: 'Hub Atribuído', className: 'st-assigned', tone: 'normal' },
+    Hub_Assigning: { label: 'Atribuindo', className: 'st-assigned', tone: 'normal' },
+    Avulso: { label: 'AVULSO', className: 'st-avulso', tone: 'normal' },
     SOC_LHTransported: { label: 'SOC LH', className: 'st-soc-lh', tone: 'normal' },
-    SOC_Staging: { label: 'SOC Staging', className: 'st-other', tone: 'normal' },
-    LMHub_Packed: { label: 'LMHub Packed', className: 'st-other', tone: 'normal' },
     Avaria: { label: 'Avaria', className: 'st-damage', tone: 'high' },
     OnHold: { label: 'OnHold', className: 'st-hold', tone: 'critical' },
     Other: { label: 'Outros', className: 'st-other', tone: 'normal' }
@@ -317,7 +336,6 @@
   }
 
   function repairText(value) {
-    if (!/[?ÃƒÃ‚ï¿½]/.test(value)) return value;
     const commonFixed = value
       .replaceAll('Cr?tico', 'Crítico')
       .replaceAll('ocorr?ncias', 'ocorrências')
@@ -374,7 +392,32 @@
 
   function driverRecordById(driverId) {
     const key = driverIdKey(driverId);
-    return manualDriverCorrections[key] || driverDb.byId?.[key] || null;
+    return driverDb.byId[key] || null;
+  }
+
+  async function loadDriverDirectory(session, revision) {
+    const owner = session.user.id || session.user.email;
+    if (directoryOwner === owner) return;
+    const byId = Object.create(null), byName = Object.create(null);
+    try {
+      for (let offset = 0; ; offset += 200) {
+        const { data, error } = await supabaseClient.from('dashboard_drivers')
+          .select('id,name,city,vehicle_type').order('id').range(offset, offset + 199);
+        if (revision !== authRevision) return;
+        if (error) throw error;
+        for (const item of data) {
+          byId[item.id] = { id: item.id, name: item.name, city: item.city, vehicleType: item.vehicle_type };
+          byName[normalizeTextKey(item.name)] = item.id;
+        }
+        if (data.length < 200) break;
+      }
+      if (!Object.keys(byId).length) throw new Error('empty directory');
+      driverDb = { byId, byName };
+      directoryOwner = owner;
+      document.getElementById('driverDirectoryNotice').hidden = true;
+    } catch {
+      if (revision === authRevision) document.getElementById('driverDirectoryNotice').hidden = false;
+    }
   }
 
   function driverRecordByName(name) {
@@ -451,6 +494,933 @@
 
   function persistManualCepRegistry() {
     localStorage.setItem(MANUAL_CEP_KEY, JSON.stringify(normalizedManualCepRegistry()));
+  }
+
+  function normalizeTrackingLocationRegistry(registry) {
+    return Object.entries(registry || {}).reduce((normalized, [key, item]) => {
+      const tracking = trackingLocationKey(item?.tracking || key);
+      if (!tracking) return normalized;
+      const city = clean(item?.city || item?.buyer_address_city_name || '');
+      const bairro = clean(item?.bairro || item?.neighborhood || '');
+      if (!city && !bairro) return normalized;
+      normalized[tracking] = {
+        tracking,
+        city,
+        bairro,
+        updatedAt: item?.updatedAt || item?.createdAt || new Date().toISOString()
+      };
+      return normalized;
+    }, {});
+  }
+
+  function openTrackingLocationDb() {
+    if (!window.indexedDB) return Promise.reject(new Error('Este navegador não oferece armazenamento IndexedDB.'));
+    if (!trackingLocationDbPromise) {
+      trackingLocationDbPromise = new Promise((resolve, reject) => {
+        const request = window.indexedDB.open(TRACKING_LOCATION_DB_NAME, 1);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(TRACKING_LOCATION_STORE)) {
+            db.createObjectStore(TRACKING_LOCATION_STORE, { keyPath: 'key' });
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          db.onversionchange = () => {
+            db.close();
+            trackingLocationDbPromise = null;
+          };
+          resolve(db);
+        };
+        request.onerror = () => {
+          trackingLocationDbPromise = null;
+          reject(request.error || new Error('Não foi possível abrir o banco local de rastreios.'));
+        };
+      });
+    }
+    return trackingLocationDbPromise;
+  }
+
+  async function readTrackingLocationRegistryFromDb() {
+    const db = await openTrackingLocationDb();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(TRACKING_LOCATION_STORE, 'readonly');
+      const request = transaction.objectStore(TRACKING_LOCATION_STORE).get(TRACKING_LOCATION_DB_KEY);
+      let registry = {};
+      request.onsuccess = () => { registry = request.result?.value || {}; };
+      transaction.oncomplete = () => resolve(registry);
+      transaction.onerror = () => reject(transaction.error || new Error('Não foi possível ler o mapa de rastreios.'));
+      transaction.onabort = () => reject(transaction.error || new Error('A leitura do mapa de rastreios foi cancelada.'));
+    });
+  }
+
+  async function writeTrackingLocationRegistryToDb(registry) {
+    const db = await openTrackingLocationDb();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(TRACKING_LOCATION_STORE, 'readwrite');
+      transaction.objectStore(TRACKING_LOCATION_STORE).put({ key: TRACKING_LOCATION_DB_KEY, value: registry });
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error('Não foi possível salvar o mapa de rastreios.'));
+      transaction.onabort = () => reject(transaction.error || new Error('O salvamento do mapa de rastreios foi cancelado.'));
+    });
+  }
+
+  function removeLegacyTrackingLocationRegistry() {
+    try { localStorage.removeItem(TRACKING_LOCATION_KEY); } catch (error) { /* armazenamento legado pode estar bloqueado */ }
+  }
+
+  function loadTrackingLocationRegistry() {
+    if (trackingLocationLoadPromise) return trackingLocationLoadPromise;
+    trackingLocationLoadPromise = readTrackingLocationRegistryFromDb().then(stored => {
+      cachedTrackingMap = stored.scope && stored.registry ? stored : null;
+    }).catch(error => console.warn('loadTrackingLocationRegistry', error));
+    return trackingLocationLoadPromise;
+  }
+
+  async function persistTrackingLocationRegistry(registry) {
+    cachedTrackingMap = { scope: state.importedAt, revision: state.trackingMapUpdatedAt, registry };
+    try {
+      await writeTrackingLocationRegistryToDb(cachedTrackingMap);
+      removeLegacyTrackingLocationRegistry();
+    } catch (error) {
+      console.warn('persistTrackingLocationRegistry', error);
+    }
+  }
+
+  function trackingLocationKey(value) {
+    return clean(value).toUpperCase().replace(/\s+/g, '');
+  }
+
+  function expectationMapEntries(registry) {
+    const selected = Object.create(null);
+    for (const row of state.rows) {
+      const key = trackingLocationKey(raw(row, 'tracking'));
+      if (key && Object.hasOwn(registry, key)) selected[key] = registry[key];
+    }
+    return selected;
+  }
+
+  function resetTrackingMap() {
+    state.trackingLocationRegistry = {};
+    state.trackingMapUpdatedAt = '';
+  }
+
+  const trackingDayFormatter = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+
+  function trackingDay(timestamp) {
+    const ms = Date.parse(timestamp || '');
+    return Number.isFinite(ms) ? trackingDayFormatter.format(ms) : '';
+  }
+
+  function currentDayMap() {
+    const day = trackingDay(state.importedAt);
+    return day && cachedTrackingMap && trackingDay(cachedTrackingMap.scope) === day ? cachedTrackingMap : null;
+  }
+
+  function reapplyDayMap() {
+    const map = currentDayMap();
+    if (!map) return resetTrackingMap();
+    state.trackingMapUpdatedAt = map.revision;
+    state.trackingLocationRegistry = expectationMapEntries(map.registry);
+  }
+
+  async function restoreTrackingMap(payload) {
+    const scope = payload.importedAt || payload.savedAt;
+    const day = trackingDay(scope);
+    if (!day || day !== trackingDay(state.importedAt) || (payload.trackingMapDay && payload.trackingMapDay !== day)) return;
+    const revision = payload.trackingMapUpdatedAt || scope;
+    if (state.trackingMapUpdatedAt >= revision) return;
+    let registry = payload.trackingLocationRegistry || {};
+    if (!payload.trackingMapDay && !payload.trackingMapUpdatedAt) {
+      // O mapa histórico não tinha escopo: migre só as BRs presentes na expectativa de origem.
+      if (state.trackingMapUpdatedAt) return;
+      const scoped = Object.create(null);
+      for (const row of payload.rows || []) {
+        const key = trackingLocationKey(row.tracking);
+        if (key && Object.hasOwn(registry, key)) scoped[key] = registry[key];
+      }
+      registry = scoped;
+    }
+    if (!Object.keys(registry).length) return;
+    registry = normalizeTrackingLocationRegistry(registry);
+    state.trackingLocationRegistry = expectationMapEntries(registry);
+    state.trackingMapUpdatedAt = revision;
+    await persistTrackingLocationRegistry(registry);
+  }
+
+  function hasLocationValue(value, fallback) {
+    const normalized = removeAccents(value).trim().toLowerCase();
+    return Boolean(normalized && normalized !== removeAccents(fallback).trim().toLowerCase() && normalized !== '(vazio)');
+  }
+
+  function normalizedLocationHeader(header) {
+    return removeAccents(header).replace(/[^a-z0-9]/g, '');
+  }
+
+  function findLocationColumn(headers, aliases) {
+    const normalizedAliases = new Set(aliases.map(normalizedLocationHeader));
+    return headers.find(header => normalizedAliases.has(normalizedLocationHeader(header))) || '';
+  }
+
+  function setTrackingLocationMessage(message, type = '') {
+    if (!els.trackingLocationMessage) return;
+    els.trackingLocationMessage.textContent = message;
+    els.trackingLocationMessage.className = type ? `muted ${type}` : 'muted';
+  }
+
+  function renderTrackingLocationStatus() {
+    const mapCount = Object.keys(state.trackingLocationRegistry).length;
+    if (els.trackingLocationCount) {
+      els.trackingLocationCount.textContent = `${number(mapCount)} BRs no mapa desta expectativa`;
+    }
+    if (els.trackingLocationMessage && !els.trackingLocationMessage.dataset.customMessage) {
+      els.trackingLocationMessage.textContent = state.trackingMapUpdatedAt
+        ? (mapCount ? 'Mapa do dia aplicado à expectativa atual.' : 'Nenhuma BR desta expectativa corresponde ao mapa do dia.')
+        : state.rows.length ? 'Ainda não há mapa de rastreio para este dia.' : 'Importe a expectativa do dia primeiro.';
+    }
+  }
+
+  async function importTrackingLocations(rows, filename) {
+    const groups = new Map();
+    rows.forEach(row => {
+      const source = `${row.__file || filename}\u0000${row.__sheet || ''}`;
+      if (!groups.has(source)) groups.set(source, []);
+      groups.get(source).push(row);
+    });
+
+    if (!state.rows.length || !state.importedAt) throw new Error('Importe a expectativa do dia antes do mapa de cidades.');
+    const updatedAt = new Date(Math.max(Date.now(), (Date.parse(state.trackingMapUpdatedAt) || 0) + 1)).toISOString();
+    const incoming = Object.create(null);
+    let validRows = 0;
+    let supportedGroups = 0;
+    groups.forEach(groupRows => {
+      const headers = Object.keys(groupRows[0] || {}).filter(header => !header.startsWith('__'));
+      const trackingColumn = findLocationColumn(headers, ['BR', 'shipment_id', 'shipment id', 'tracking', 'tracking_code', 'sls tracking', 'rastreio']);
+      const cityColumn = findLocationColumn(headers, ['buyer_address_city_name', 'cidade', 'city']);
+      const bairroColumn = findLocationColumn(headers, ['neighborhood', 'bairro', 'district']);
+      if (!trackingColumn || !cityColumn) return;
+      supportedGroups += 1;
+
+      groupRows.forEach(row => {
+        const tracking = trackingLocationKey(row[trackingColumn]);
+        const city = clean(row[cityColumn]);
+        const bairro = bairroColumn ? clean(row[bairroColumn]) : '';
+        if (!tracking || (!city && !bairro)) return;
+        const current = incoming[tracking];
+        incoming[tracking] = {
+          tracking,
+          city: city || current?.city || '',
+          bairro: bairro || current?.bairro || '',
+          updatedAt
+        };
+        validRows += 1;
+      });
+    });
+
+    if (!supportedGroups) {
+      throw new Error('Colunas necessárias não encontradas. A planilha precisa ter BR ou shipment_id e buyer_address_city_name; neighborhood é opcional.');
+    }
+    const importedTrackings = Object.keys(incoming);
+    if (!importedTrackings.length) throw new Error('Nenhuma linha com BR e cidade ou bairro preenchidos foi encontrada.');
+
+    const next = expectationMapEntries(incoming);
+    const matchedKeys = Object.keys(next);
+    if (!matchedKeys.length) throw new Error('Nenhuma BR pertence à expectativa atual. O mapa anterior foi mantido.');
+    const previous = currentDayMap()?.registry || state.trackingLocationRegistry;
+    for (const key of importedTrackings) {
+      if (!incoming[key].bairro) incoming[key].bairro = previous[key]?.bairro || '';
+    }
+    state.trackingLocationRegistry = next;
+    state.trackingMapUpdatedAt = updatedAt;
+    await persistTrackingLocationRegistry(incoming);
+    return { filename, validRows, imported: importedTrackings.length, matched: matchedKeys.length, ignoredGroups: groups.size - supportedGroups };
+  }
+
+  async function handleTrackingLocationFile(file) {
+    if (!file || importInProgress) return;
+    if (!state.rows.length || !state.importedAt) {
+      setCloudStatus('Rastreio cidades: importe a expectativa do dia primeiro.', 'warn');
+      if (els.trackingLocationFileInput) els.trackingLocationFileInput.value = '';
+      return;
+    }
+    setImportBusy(true, `Importação: lendo localização por BR (${file.name})...`);
+    await nextFrame();
+    try {
+      let rows;
+      try {
+        rows = await importFilesWithWorker([file]);
+      } catch (workerError) {
+        if (typeof XLSX === 'undefined') throw workerError;
+        setCloudStatus('Rastreio cidades: modo rápido não concluiu; tentando modo compatível...', 'warn');
+        rows = [];
+        await importExpectationFile(file, rows);
+      }
+      setCloudStatus(`Rastreio cidades: ${number(rows.length)} linhas lidas. Atualizando o mapa...`, 'warn');
+      const result = await importTrackingLocations(rows, file.name);
+      renderAll();
+      const unmatched = result.imported - result.matched;
+      const completionMessage = `Rastreio cidades concluído: ${number(result.matched)} BRs no mapa desta expectativa.`;
+      setCloudStatus(completionMessage, 'ok');
+      setTrackingLocationMessage(
+        `${number(result.matched)} BRs na expectativa atual. ${number(unmatched)} BRs do mapa disponíveis para as próximas atualizações do dia.${result.ignoredGroups ? ` ${number(result.ignoredGroups)} arquivo(s)/aba(s) sem as colunas necessárias foram ignorados.` : ''}`,
+        'ok'
+      );
+      scheduleCloudSave(900);
+    } catch (error) {
+      console.error('handleTrackingLocationFile', error);
+      const details = friendlyCloudError(error);
+      setCloudStatus(`Rastreio cidades: falha na importação (${details}).`, 'error');
+      setTrackingLocationMessage(`Não foi possível importar: ${details}`, 'error');
+    } finally {
+      if (els.trackingLocationFileInput) els.trackingLocationFileInput.value = '';
+      setImportBusy(false);
+    }
+  }
+
+  function resetScanResult() {
+    scanJsonDraft = null;
+    els.scanJsonControls?.classList.add('hidden');
+    if (els.scanJsonDay) els.scanJsonDay.textContent = '';
+    scanReport = null;
+    scanMessage = '';
+    scanPage = 0;
+    if (els.scanRows) els.scanRows.textContent = '';
+    if (els.scanMessage) els.scanMessage.textContent = '';
+    if (els.scanFilter) els.scanFilter.value = '';
+    if (els.activeScanRows) els.activeScanRows.textContent = '';
+    if (els.waitingScanRows) els.waitingScanRows.textContent = '';
+    if (els.waitingScanSearch) els.waitingScanSearch.value = '';
+    if (els.waitingScanCount) els.waitingScanCount.textContent = '0';
+    if (els.activeScanSearch) els.activeScanSearch.value = '';
+    if (els.activeScanCount) els.activeScanCount.textContent = '';
+    if (els.clearScansBtn) els.clearScansBtn.disabled = true;
+    els.scanResults?.classList.add('hidden');
+  }
+
+  function todaysScanQueue() {
+    const day = trackingDay(new Date().toISOString());
+    if (dailyScanQueue?.day !== day) dailyScanQueue = { day, entries: new Map() };
+    return dailyScanQueue;
+  }
+
+  function scanQueueKey(br, note) {
+    return JSON.stringify([trackingLocationKey(br), low(note)]);
+  }
+
+  function scanLine(note, detail) {
+    return detail ? `${note} | ${detail}` : note;
+  }
+
+  // Legacy imports store a plain line. Enriched lines keep the original identity for updates and removal.
+  function managedScanText(item) {
+    return typeof item === 'string' ? item : item.text;
+  }
+
+  function managedScanBase(item) {
+    return typeof item === 'string' ? item : item.base;
+  }
+
+  function scanQueuePayload() {
+    const { day, entries } = todaysScanQueue();
+    return { day, entries: [...entries.values()] };
+  }
+
+  function mergeScanQueue(snapshot) {
+    const queue = todaysScanQueue();
+    if (snapshot?.day !== queue.day || !Array.isArray(snapshot.entries)) return;
+    for (const item of snapshot.entries) {
+      const br = trackingLocationKey(item?.br);
+      const note = clean(item?.note);
+      if (!br || !/^Bipado por .+: .+$/.test(note)) continue;
+      const key = scanQueueKey(br, note);
+      // A consumed or cancelled entry wins against an older device's pending copy.
+      const current = queue.entries.get(key);
+      if (!current || item.closed === true || (!current.closed && registryDateMs(item.updatedAt) > registryDateMs(current.updatedAt))) {
+        const detail = clean(item.detail).replace(/\s+/g, ' ');
+        queue.entries.set(key, { br, note, closed: item.closed === true,
+          ...(detail ? { detail, updatedAt: item.updatedAt || '' } : {}) });
+      }
+    }
+  }
+
+  function appendScanNote(row, note, detail = '', legacyNotes = []) {
+    const previous = latestTreatmentOf(row, '');
+    const lines = previous ? previous.split(/\r?\n/) : [];
+    const records = [...(treatmentRecordForRow(row)?.scanNotes || [])];
+    // Replace only original import lines for this BR and scan, never edited notes.
+    let migrated = false;
+    for (const legacy of legacyNotes) {
+      const index = records.findIndex(item => low(managedScanBase(item)) === low(legacy));
+      if (index < 0) continue;
+      const oldLine = lines.lastIndexOf(managedScanText(records[index]));
+      if (oldLine < 0) continue;
+      if (!detail && lines[oldLine].includes(' | ')) detail = lines[oldLine].split(' | ').slice(1).join(' | ');
+      lines.splice(oldLine, 1);
+      records.splice(index, 1);
+      migrated = true;
+    }
+    const text = scanLine(note, detail);
+    const recordIndex = records.findIndex(item => low(managedScanBase(item)) === low(note));
+    const lineIndex = recordIndex < 0 ? -1 : lines.lastIndexOf(managedScanText(records[recordIndex]));
+    if (lineIndex >= 0) {
+      if (detail && low(lines[lineIndex]) !== low(text)) {
+        lines[lineIndex] = text;
+        records[recordIndex] = { base: note, text };
+      } else if (!migrated) return false;
+    } else if (!lines.some(line => low(line) === low(text))) {
+      // Keep timed scans ordered even when an earlier batch arrives later.
+      const clock = base => base.match(/ às (\d{2}:\d{2}:\d{2}): /)?.[1];
+      const time = clock(note);
+      const later = time && records.find(item => clock(managedScanBase(item)) > time);
+      const index = later ? lines.findIndex(line => records.some(item =>
+        managedScanText(item) === line && clock(managedScanBase(item)) > time)) : -1;
+      lines.splice(index < 0 ? lines.length : index, 0, text);
+      records.push(detail ? { base: note, text } : note);
+    } else if (!migrated) return false;
+    storeRowTreatment(row, lines.join('\n'), records);
+    return true;
+  }
+
+  function matchWaitingScans() {
+    const queue = todaysScanQueue();
+    if (!queue.entries.size || trackingDay(state.importedAt) !== queue.day) return 0;
+    const waiting = new Map();
+    for (const item of queue.entries.values()) {
+      if (item.closed) continue;
+      if (!waiting.has(item.br)) waiting.set(item.br, []);
+      waiting.get(item.br).push(item);
+    }
+    if (!waiting.size) return 0;
+    let matched = 0;
+    for (const row of state.rows) {
+      if (row.__file === 'Avaria manual') continue;
+      const br = trackingLocationKey(raw(row, 'tracking'));
+      const events = waiting.get(br);
+      if (!events) continue;
+      for (const event of events) {
+        appendScanNote(row, event.note, event.detail);
+        event.closed = true;
+        matched++;
+      }
+      waiting.delete(br);
+      if (!waiting.size) break;
+    }
+    return matched;
+  }
+
+  function routeScanSheet(name) {
+    const sheet = normalizedLocationHeader(name || '');
+    return sheet === 'socbipadasemat' ? 'AT' : sheet === 'receivednaoconfirmados' ? 'RT' : '';
+  }
+
+  function sanlogEventSheet(sheet, headers) {
+    return (sheet === 'Bipagens' || sheet === 'Eventos') && headers.includes('SLS Tracking Number') &&
+      Boolean(findLocationColumn(headers, ['Operador', 'Operator', 'Nome do operador'])) && headers.includes('Data') && headers.includes(sheet === 'Eventos' ? 'Evento' : 'Retorno da SPX');
+  }
+
+  function scanLayout(headers, sheet) {
+    const column = (...aliases) => findLocationColumn(headers, aliases);
+    const br = column('SLS Tracking Number', 'BR', 'shipment_id', 'Tracking Number', 'tracking', 'código de rastreio');
+    const route = routeScanSheet(sheet);
+    const errorDescription = column('Descrição do erro', 'Motivo do erro', 'Motivo da falha', 'Mensagem de erro', 'Error message');
+    const error = column('Erro', 'Erro de bipagem', 'Error');
+    const outcome = column('Resultado', 'Result');
+    const operator = column('Operador', 'Operator', 'Nome do operador');
+    const time = column('Horário', 'Hora', 'Data/Hora', 'Hora da bipagem', 'Time');
+    if (sanlogEventSheet(sheet, headers)) {
+      return { br, operator, time, status: column('Status') || column('Evento'), errorDescription, error, outcome,
+        message: column('Mensagem'), reply: column('Retorno da SPX'), events: true };
+    }
+    if (route) {
+      const ref = column('ID da ' + route);
+      return br && operator && ref && time ? {
+        br, operator, route, ref, time, after: column('Evento posterior'), afterTime: column('Data e hora do evento'),
+        afterOperator: column('Operador do evento'), afterRef: column('ID da RT ou AT'), errorDescription, error, outcome
+      } : null;
+    }
+    const status = column('Status', 'Shipment Status');
+    return br && operator && (status || errorDescription || error || outcome) ? { br, status, operator, time, errorDescription, error, outcome } : null;
+  }
+
+  function routeScanTime(value, withDate = false) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? XLSX.SSF.format(withDate ? 'dd/mm/yyyy hh:mm:ss' : 'hh:mm:ss', value) : clean(value);
+  }
+
+  function reconcileScans(rows, reportDay) {
+    const layouts = new Map(), scans = new Map(), expected = new Map();
+    let ignoredSheets = 0, noTracking = 0, duplicates = 0;
+    for (const row of rows) {
+      const source = JSON.stringify([row.__file, row.__sheet]);
+      if (!layouts.has(source)) {
+        const headers = Object.keys(row).filter(key => !key.startsWith('__'));
+        layouts.set(source, scanLayout(headers, row.__sheet));
+        if (!layouts.get(source)) ignoredSheets++;
+      }
+      const cols = layouts.get(source);
+      if (!cols) continue;
+      const br = trackingLocationKey(row[cols.br]);
+      if (!br) { noTracking++; continue; }
+      const operator = clean(row[cols.operator]).replace(/\s+/g, ' ');
+      const ref = cols.route ? clean(row[cols.ref]).replace(/\s+/g, ' ') : '';
+      const status = cols.route === 'AT' ? 'SOC bipada em AT' : cols.route === 'RT' ? 'Received não confirmado' : clean(row[cols.status]).replace(/\s+/g, ' ');
+      if (!scans.has(br)) scans.set(br, { entries: new Map(), readings: [] });
+      const group = scans.get(br);
+      const optional = column => column ? clean(row[column]).replace(/\s+/g, ' ') : '';
+      const error = optional(cols.errorDescription) || optional(cols.error), after = optional(cols.after), outcome = optional(cols.outcome);
+      const message = optional(cols.message), reply = optional(cols.reply);
+      const finding = [error && 'Erro informado: ' + error, after && 'Evento posterior: ' + after,
+        outcome && 'Resultado: ' + outcome, message && 'Mensagem: ' + message, reply && 'Retorno da SPX: ' + reply].filter(Boolean).join(' · ');
+      // Later events describe the original scan; they are not new primary scans or status overrides.
+      if (cols.route) {
+        group.readings.push({
+          route: cols.route, ref, operator, time: routeScanTime(row[cols.time]), after, error,
+          afterTime: routeScanTime(cols.afterTime ? row[cols.afterTime] : '', true), afterOperator: optional(cols.afterOperator),
+          afterRef: optional(cols.afterRef), outcome
+        });
+      }
+      const clock = cols.time && routeScanTime(row[cols.time]).match(/(?:^|[ T])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=$|[.\s])/);
+      const time = clock ? clock[1].padStart(2, '0') + ':' + clock[2] + ':' + (clock[3] || '00') : '';
+      const key = JSON.stringify([cols.route, low(ref), low(operator), time, low(status)]);
+      const prior = group.entries.get(key);
+      if (!prior) group.entries.set(key, { br, status, operator, time, route: cols.route, ref, findings: new Set() });
+      else if (!finding || prior.findings.has(finding)) duplicates++;
+      if (finding) group.entries.get(key).findings.add(finding);
+      const device = optional('Bipador');
+      if (/^Bipador\s+\d+\s+\(BIP-[A-Z0-9-]+\)$/i.test(device) && low(device) !== low(operator)) {
+        const entry = group.entries.get(key);
+        (entry.devices ??= new Set()).add(device);
+      }
+    }
+    if (layouts.size === ignoredSheets) {
+      if (rows.some(row => routeScanSheet(row.__sheet))) {
+        throw new Error('No rastreio SanLog, confira as colunas de BR, Operador, Horário e ID da AT ou ID da RT na aba correspondente.');
+      }
+      throw new Error('Confira as três colunas necessárias: BR (ou SLS Tracking Number), Operador e Status, Erro ou Resultado.');
+    }
+    const queue = todaysScanQueue();
+    const day = reportDay || queue.day;
+    const canQueue = day === queue.day;
+    const sameExpectation = trackingDay(state.importedAt) === day;
+    for (const row of sameExpectation ? state.rows : []) {
+      if (row.__file === 'Avaria manual') continue;
+      const br = trackingLocationKey(raw(row, 'tracking'));
+      if (br && scans.has(br)) expected.set(br, row);
+    }
+    const items = [], pending = [], byStatus = new Map();
+    let unchanged = 0, applied = 0, queued = 0, settled = 0, refreshed = 0;
+    function classify(entry) {
+      const { br, status, operator, time, route, ref } = entry;
+      const row = expected.get(br);
+      const missingEvent = !status && !entry.findings.size;
+      if (missingEvent && !operator) entry.result = 'Status e operador não informados';
+      else if (!operator) entry.result = 'Operador não informado';
+      else if (missingEvent) entry.result = 'Status não informado';
+      else if (route && !ref) entry.result = `ID da ${route} não informado`;
+      else if (!row && !canQueue) entry.result = sameExpectation ? 'Fora da expectativa desse dia' : 'Consulta: outra data';
+      else {
+        const prefix = 'Bipado por ' + operator + (route ? ` na ${route} ${ref}` : '');
+        const event = ': ' + (status || 'Conferência de bipagem');
+        const suffix = (route ? ` na ${route} ${ref}` : '') + event;
+        const note = prefix + (time ? ' às ' + time : '') + event;
+        const legacyNotes = Array.from(entry.devices || [], device => 'Bipado por ' + device + suffix);
+        if (time) legacyNotes.push(prefix + event);
+        if (canQueue) for (const legacy of legacyNotes) {
+          const old = queue.entries.get(scanQueueKey(br, legacy));
+          if (old && !old.closed) { old.closed = true; settled++; }
+        }
+        const key = scanQueueKey(br, note);
+        const previous = canQueue ? queue.entries.get(key) : null;
+        const detail = [...entry.findings].sort().join(' / ') || (!previous?.closed && previous?.detail) || '';
+        if (!row) {
+          if (!previous) {
+            queue.entries.set(key, { br, note, closed: false, ...(detail ? { detail, updatedAt: new Date().toISOString() } : {}) });
+            queued++;
+          } else if (!previous.closed && detail && low(detail) !== low(previous.detail)) {
+            previous.detail = detail;
+            previous.updatedAt = new Date(Math.max(Date.now(), registryDateMs(previous.updatedAt) + 1)).toISOString();
+            refreshed++;
+          }
+          entry.result = previous?.closed ? 'Leitura já encerrada neste dia' : 'Aguardando BR na expectativa do dia';
+        } else if (appendScanNote(row, note, detail, legacyNotes)) {
+          applied++;
+          entry.result = 'Tratativa registrada';
+        } else {
+          unchanged++;
+          entry.result = 'Já registrada';
+        }
+        if (row && previous && !previous.closed) { previous.closed = true; settled++; }
+      }
+      return Boolean(missingEvent || !operator || (route && !ref) || (!row && (sameExpectation || canQueue)));
+    }
+    let hasReadings = false;
+    for (const [br, group] of scans) {
+      const entries = [...group.entries.values()].sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
+      let needsReview = false;
+      for (const entry of entries) {
+        if (classify(entry)) needsReview = true;
+        delete entry.findings;
+        delete entry.devices;
+      }
+      const joined = field => [...new Set(entries.map(e => e[field]).filter(Boolean))].join(' / ');
+      const item = entries.length === 1 ? entries[0] : { br, status: joined('status'), operator: joined('operator'), result: joined('result') };
+      const row = expected.get(br);
+      if (row) {
+        item.expectationStatus = statusOf(row);
+        item.treatment = copiedTreatment(row);
+        const status = isReceived(item.expectationStatus) ? 'Hub_Received' : item.expectationStatus;
+        if (!byStatus.has(status)) byStatus.set(status, []);
+        byStatus.get(status).push(item);
+      }
+      if (group.readings.length) { item.readings = group.readings; hasReadings = true; }
+      items.push(item);
+      if (needsReview) pending.push(item);
+    }
+    return { items, pending, byStatus, received: byStatus.get('Hub_Received') || [], applied, queued, settled, refreshed, unchanged, ignoredSheets, noTracking, duplicates, hasReadings };
+  }
+
+  function visibleScanReportItems() {
+    if (els.scanFilter.value === 'pending') return scanReport.pending;
+    if (els.scanFilter.value) return scanReport.byStatus.get(els.scanFilter.value) || [];
+    return scanReport.items;
+  }
+
+  function renderScanView() {
+    if (!els.scanMessage) return;
+    renderActiveScans();
+    renderWaitingScans();
+    els.scanImportBtn.disabled = importInProgress;
+    els.scanMessage.textContent = scanMessage || (state.rows.length
+      ? `${number(state.rows.length)} pacotes na expectativa atual.` : 'Sem expectativa carregada. As bipagens válidas ficarão aguardando a importação de hoje.');
+    els.scanResults.classList.toggle('hidden', !scanReport);
+    if (!scanReport) return;
+    const items = visibleScanReportItems();
+    const pages = Math.max(1, Math.ceil(items.length / 100));
+    scanPage = Math.max(0, Math.min(scanPage, pages - 1));
+    els.scanPage.textContent = `${number(items.length)} BRs · Página ${scanPage + 1} de ${pages}`;
+    els.scanPrev.disabled = scanPage === 0;
+    els.scanNext.disabled = scanPage === pages - 1;
+    const showHistory = scanReport.hasReadings;
+    document.getElementById('scanHistoryHead').classList.toggle('hidden', !showHistory);
+    els.scanRows.innerHTML = items.slice(scanPage * 100, (scanPage + 1) * 100).map((item, i) => {
+      const count = item.readings?.length || 0;
+      const history = count ? `<details data-scan-index="${scanPage * 100 + i}"><summary>${number(count)} ${plural(count, 'leitura', 'leituras')}</summary></details>` : '';
+      return `<tr><td>${html(item.br)}</td><td>${html(item.status)}</td><td>${html(item.operator)}</td><td>${item.expectationStatus ? statusPill(item.expectationStatus) : ''}</td><td>${html(item.treatment || '')}</td><td>${html(item.result)}</td>${showHistory ? '<td>' + history + '</td>' : ''}</tr>`;
+    }).join('') || `<tr><td colspan="${showHistory ? 7 : 6}">Nenhuma BR nesta lista.</td></tr>`;
+  }
+
+  function expandScanReadings(event) {
+    const details = event.target;
+    if (!details.open || !details.matches('details[data-scan-index]') || details.childElementCount !== 1 || !scanReport) return;
+    const items = visibleScanReportItems();
+    const readings = items[Number(details.dataset.scanIndex)]?.readings || [];
+    details.insertAdjacentHTML('beforeend', '<ol>' + readings.map(r => {
+      const primary = [r.time, r.route + ' ' + (r.ref || '(sem ID)'), r.operator].filter(Boolean).join(' · ');
+      const later = [r.after, r.afterTime].filter(Boolean).join(' · ');
+      return `<li><strong>${html(primary)}</strong>${later ? '<br>Evento posterior: ' + html(later) : ''}${r.afterOperator ? '<br>Operador do evento: ' + html(r.afterOperator) : ''}${r.afterRef ? '<br>ID da RT ou AT do evento: ' + html(r.afterRef) : ''}${r.error ? '<br>Erro informado: ' + html(r.error) : ''}${r.outcome ? '<br>Resultado: ' + html(r.outcome) : ''}</li>`;
+    }).join('') + '</ol>');
+  }
+
+  function renderWaitingScans() {
+    if (!els.waitingScanRows) return;
+    const waiting = [...todaysScanQueue().entries.values()].filter(item => !item.closed);
+    els.waitingScanCount.textContent = number(waiting.length);
+    const query = low(els.waitingScanSearch.value);
+    const visible = query ? waiting.filter(i => low(i.br).includes(query) || low(scanLine(i.note, i.detail)).includes(query)) : waiting;
+    els.waitingScanRows.innerHTML = visible.slice(0, 100).map(i =>
+      `<tr><td>${html(i.br)}</td><td>${html(scanLine(i.note, i.detail))}</td><td><button type="button" class="mini-button danger" data-cancel-scan="${html(scanQueueKey(i.br, i.note))}"${importInProgress ? ' disabled' : ''}>Cancelar</button></td></tr>`
+    ).join('') || '<tr><td colspan="3">Nenhuma bipagem aguardando nesta busca.</td></tr>';
+    if (visible.length > 100) els.waitingScanRows.insertAdjacentHTML('beforeend', '<tr><td colspan="3">Exibindo 100 resultados. Refine a busca.</td></tr>');
+  }
+
+  function cancelWaitingScan(key) {
+    const item = todaysScanQueue().entries.get(key);
+    if (!verifiedOwner || !currentSession?.access_token || importInProgress || !item || item.closed) return;
+    if (!window.confirm(`Cancelar a bipagem que aguarda a BR ${item.br}?\n\n${scanLine(item.note, item.detail)}`)) return;
+    item.closed = true;
+    scanReport = null;
+    scanMessage = 'Bipagem pendente cancelada. A expectativa não foi alterada.';
+    scheduleCloudSave(350);
+    renderScanView();
+  }
+
+  function activeScans(br = '') {
+    const result = [];
+    for (const row of state.rows) {
+      const key = trackingKey(raw(row, 'tracking'));
+      if (!key || (br && key !== br) || row.__file === 'Avaria manual') continue;
+      const record = state.treatmentRegistry[key];
+      if (!record?.treatment?.includes('Bipado por ') && !row.__txfTratativa?.includes('Bipado por ')) continue;
+      const note = latestTreatmentOf(row);
+      const imported = record?.scanNotes || [];
+      const lines = new Set(note.split(/\r?\n/));
+      for (const line of lines) {
+        if (!/^Bipado por .+: .+$/.test(line)) continue;
+        const managed = imported.find(item => managedScanText(item) === line);
+        result.push({ row, key, line, base: managed ? managedScanBase(managed) : line, verified: Boolean(managed) });
+      }
+    }
+    return result;
+  }
+
+  function renderActiveScans() {
+    if (!els.activeScanRows) return;
+    const items = activeScans();
+    const query = low(els.activeScanSearch.value);
+    const visible = query ? items.filter(i => {
+      const status = statusOf(i.row);
+      return low(i.key).includes(query) || low(i.line).includes(query) || low(statusConfig[status]?.label || status).includes(query);
+    }) : items;
+    const limit = 100;
+    els.activeScanCount.textContent = visible.length > limit
+      ? `Exibindo ${limit} de ${number(visible.length)} bipagens. Refine a busca.`
+      : `${number(visible.length)} ${plural(visible.length, 'bipagem', 'bipagens')}${query ? ' na busca' : ' na expectativa'}.`;
+    els.clearScansBtn.disabled = importInProgress || !items.some(i => i.verified);
+    els.activeScanRows.innerHTML = visible.slice(0, limit).map(i =>
+      `<tr><td>${html(i.key)}</td><td>${statusPill(statusOf(i.row))}</td><td>${html(i.line)}</td><td><button type="button" class="mini-button danger" data-scan-br="${html(i.key)}" data-scan-note="${html(i.line)}"${importInProgress ? ' disabled' : ''}>${i.verified ? 'Remover' : 'Revisar anotação'}</button></td></tr>`
+    ).join('') || '<tr><td colspan="4">Nenhuma bipagem encontrada.</td></tr>';
+  }
+
+  function removeScans(br = '', note = '') {
+    if (importInProgress || !verifiedOwner || !currentSession?.access_token) return;
+    const targets = activeScans(br).filter(i => br ? i.line === note : i.verified);
+    if (!targets.length) return;
+    const prompt = br
+      ? `${targets[0].verified ? 'Remover esta bipagem' : 'Anotação sem identificação de origem. Remover exatamente esta linha'} da BR ${br}?\n\n${note}`
+      : `Remover todas as ${number(targets.length)} bipagens com origem confirmada na expectativa atual, inclusive as que estão fora da busca?`;
+    if (!window.confirm(`${prompt}\n\nOs pacotes, os status e as outras tratativas serão mantidos.`)) return;
+    const byRow = new Map();
+    const queue = todaysScanQueue();
+    for (const { row, key, line, base, verified } of targets) {
+      if (verified) queue.entries.set(scanQueueKey(key, base), { br: trackingLocationKey(key), note: base, closed: true });
+      if (!byRow.has(row)) byRow.set(row, new Set());
+      byRow.get(row).add(line);
+    }
+    for (const [row, removed] of byRow) {
+      const lines = latestTreatmentOf(row).split(/\r?\n/);
+      const keep = (treatmentRecordForRow(row)?.scanNotes || []).filter(item => !removed.has(managedScanText(item)));
+      for (const line of removed) {
+        const index = lines.lastIndexOf(line);
+        if (index !== -1) lines.splice(index, 1);
+      }
+      storeRowTreatment(row, lines.join('\n'), keep);
+    }
+    scanReport = null;
+    scanMessage = `Bipagens removidas: ${number(targets.length)}. Pacotes mantidos na expectativa.`;
+    scheduleCloudSave(350);
+    renderAll();
+  }
+
+  function finishScanImport(rows, label, reportDay) {
+    scanPage = 0;
+    if (els.scanFilter) els.scanFilter.value = '';
+    scanReport = reconcileScans(rows, reportDay);
+    const { applied, queued, settled, refreshed, unchanged, pending, duplicates, noTracking, ignoredSheets } = scanReport;
+    const readOnly = reportDay && reportDay !== trackingDay(state.importedAt) && reportDay !== todaysScanQueue().day;
+    scanMessage = readOnly
+      ? `${label}: somente consulta. Nenhuma tratativa ou pendência de hoje foi alterada. ${number(pending.length)} BR(s) para revisar.`
+      : `${label}: ${number(applied)} tratativa(s) registrada(s), ${number(unchanged)} já registrada(s), ${number(pending.length)} BR(s) com pendência.`;
+    const matched = [...scanReport.byStatus.values()].reduce((sum, group) => sum + group.length, 0);
+    if (!readOnly) scanMessage += ` BRs do arquivo encontradas na expectativa: ${number(matched)} de ${number(scanReport.items.length)}.`;
+    if (els.scanFilter) {
+      const statuses = new Set(['Hub_Received', 'SOC_LHTransported', ...scanReport.byStatus.keys()]);
+      els.scanFilter.replaceChildren(new Option('Todas as BRs', ''), new Option('Somente pendências', 'pending'),
+        ...Array.from(statuses, status => new Option(
+          `${statusConfig[status]?.label || status} na expectativa (${number(scanReport.byStatus.get(status)?.length || 0)})`, status
+        )));
+    }
+    if (scanReport.hasReadings) {
+      const traced = scanReport.items.filter(i => i.readings);
+      scanMessage += ` Histórico do rastreio: ${number(traced.reduce((n, i) => n + i.readings.length, 0))} leituras em ${number(traced.length)} BRs.`;
+    }
+    if (duplicates) scanMessage += scanReport.hasReadings ? ` Leituras adicionais da mesma bipagem: ${number(duplicates)}.` : ` ${number(duplicates)} linha(s) repetida(s).`;
+    if (noTracking) scanMessage += ` ${number(noTracking)} linha(s) sem BR.`;
+    if (ignoredSheets) scanMessage += ` ${number(ignoredSheets)} aba(s) sem as colunas necessárias.`;
+    if (queued) scanMessage += ` ${number(queued)} nova(s) bipagem(ns) guardada(s) para a expectativa de hoje.`;
+    if (refreshed) scanMessage += ` Resultado atualizado em ${number(refreshed)} bipagem(ns) aguardando a BR.`;
+    const changed = applied || queued || settled || refreshed;
+    setCloudStatus(changed ? 'Bipagem conferida. Aguardando salvamento na nuvem.' : 'Bipagem conferida. Nenhuma alteração.', changed ? 'warn' : 'ok');
+    if (changed) {
+      scheduleCloudSave(900);
+      renderAll();
+    }
+  }
+
+  function stageDatedScans(rows, name, dayForRow, canAutoApply = () => true) {
+    const days = new Map();
+    let invalidDates = 0;
+    for (const row of rows) {
+      const day = dayForRow(row);
+      if (!day) { invalidDates++; continue; }
+      if (!days.has(day)) days.set(day, []);
+      days.get(day).push(row);
+    }
+    if (!days.size) throw new Error('O relatório não contém leituras com data válida.');
+    const dates = [...days.keys()].sort().reverse();
+    if (!invalidDates && dates.length === 1 && dates[0] === todaysScanQueue().day && canAutoApply()) {
+      finishScanImport(days.get(dates[0]), name, dates[0]);
+      return;
+    }
+    const selected = [todaysScanQueue().day, trackingDay(state.importedAt)].find(date => days.has(date)) || dates[0];
+    scanJsonDraft = { name, days, invalidDates, owner: verifiedOwner, importId: state.importId };
+    if (els.scanJsonDay) {
+      els.scanJsonDay.replaceChildren(...dates.map(day =>
+        new Option(`${day.split('-').reverse().join('/')} (${number(days.get(day).length)} eventos)`, day)
+      ));
+      els.scanJsonDay.value = selected;
+    }
+    els.scanJsonControls?.classList.remove('hidden');
+    describeScanJsonDay(selected);
+    setCloudStatus('Relatório SanLog lido. Confira a data antes de continuar.', 'ok');
+  }
+
+  function stageRouteWorkbook(rows, name) {
+    const fileDays = new Map(), today = todaysScanQueue().day;
+    let allDated = true;
+    stageDatedScans(rows, name, row => {
+      if (sanlogEventSheet(row.__sheet, Object.keys(row)) && clean(row.Data)) {
+        const rawDay = typeof row.Data === 'number' ? XLSX.SSF.format('yyyy-mm-dd', row.Data) : clean(row.Data);
+        const brDate = /^(\d{2})\/(\d{2})\/(\d{4})(?:\s|$)/.exec(rawDay);
+        const iso = brDate ? [brDate[3], brDate[2], brDate[1]].join('-') : /^(\d{4}-\d{2}-\d{2})(?:[ T]|$)/.exec(rawDay)?.[1];
+        const ms = iso ? Date.parse(iso + 'T00:00:00Z') : NaN;
+        return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === iso ? iso : '';
+      }
+      const source = row.__file || name;
+      if (!fileDays.has(source)) {
+        const basename = source.split(/[\\/]/).pop();
+        const date = basename.match(/(?:^|\D)(\d{4}-\d{2}-\d{2})(?!\d)/)?.[1];
+        const ms = date && Date.parse(date + 'T00:00:00Z');
+        if (!date) allDated = false;
+        // The time of a subsequent event is not the date of the original scan.
+        fileDays.set(source, !date ? today : Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date ? date : '');
+      }
+      return fileDays.get(source);
+    }, () => allDated);
+  }
+
+  function describeScanJsonDay(day) {
+    if (!scanJsonDraft?.days.has(day)) return;
+    scanReport = null;
+    const today = day === todaysScanQueue().day;
+    const same = day === trackingDay(state.importedAt);
+    scanMessage = today ? 'Relatório de hoje. BRs fora da expectativa ficarão aguardando.'
+      : same ? 'Relatório da mesma data da expectativa aberta. Somente as BRs presentes serão atualizadas.'
+      : 'A data do relatório não corresponde à expectativa aberta nem a hoje. Disponível somente para consulta.';
+    if (scanJsonDraft.invalidDates) scanMessage += ` Eventos ignorados por data inválida: ${number(scanJsonDraft.invalidDates)}.`;
+    if (els.scanJsonApply) els.scanJsonApply.textContent = today || same ? 'Aplicar bipagens do dia' : 'Consultar dia';
+    renderScanView();
+  }
+
+  function confirmScanJsonDay(day) {
+    const draft = scanJsonDraft;
+    if (!draft?.days.has(day) || importInProgress || !currentSession?.access_token || !verifiedOwner ||
+        draft.owner !== verifiedOwner || draft.importId !== state.importId) return;
+    try {
+      finishScanImport(draft.days.get(day), `${draft.name} · ${day.split('-').reverse().join('/')}`, day);
+    } catch (error) {
+      scanReport = null;
+      scanMessage = `Não foi possível conferir esse dia: ${friendlyCloudError(error)}`;
+      setCloudStatus(scanMessage, 'error');
+    }
+    renderScanView();
+  }
+
+  async function handleScanFile(file) {
+    if (!file || importInProgress) return;
+    const owner = verifiedOwner, importId = state.importId, expectedRows = state.rows;
+    resetScanResult();
+    try {
+      if (!owner || !currentSession?.access_token) throw new Error('Entre novamente para conferir a bipagem.');
+      if (!/\.(csv|xlsx|xls|zip|json)$/i.test(file.name)) throw new Error('Selecione um CSV, Excel, ZIP de planilhas ou JSON unificado SanLog.');
+      scanMessage = 'Lendo o arquivo de bipagem...';
+      setImportBusy(true, scanMessage);
+      renderScanView();
+      let rows;
+      const isJson = /\.json$/i.test(file.name);
+      if (isJson) rows = await importFilesWithWorker([file], 'sanlog');
+      else {
+        try { rows = await importFilesWithWorker([file], true); }
+        catch {
+          rows = [];
+          await importExpectationFile(file, rows, true);
+        }
+      }
+      if (owner !== verifiedOwner || !currentSession?.access_token || importId !== state.importId || expectedRows !== state.rows) return;
+      if (!isJson && !rows.length) {
+        scanMessage = 'Nenhuma linha de dados encontrada. Exporte a planilha com as BRs preenchidas. A expectativa e as bipagens anteriores foram mantidas.';
+        setCloudStatus(scanMessage, 'warn');
+      } else if (isJson) stageDatedScans(rows, file.name, row => row.diaRelatorio);
+      else if (rows.some(row => routeScanSheet(row.__sheet) || sanlogEventSheet(row.__sheet, Object.keys(row)))) {
+        stageRouteWorkbook(rows.filter(row => !['BRs das conferências', 'Recuperações'].includes(row.__sheet)), file.name);
+      }
+      else finishScanImport(rows, file.name);
+    } catch (error) {
+      if (owner !== verifiedOwner || importId !== state.importId) return;
+      scanMessage = `Não foi possível concluir a conferência: ${friendlyCloudError(error)}`;
+      setCloudStatus(scanMessage, 'error');
+    } finally {
+      if (els.scanFileInput) els.scanFileInput.value = '';
+      setImportBusy(false);
+      renderScanView();
+    }
+  }
+
+  function normalizeAvulsoRegistry(registry) {
+    return Object.entries(registry || {}).reduce((normalized, [key, item]) => {
+      const tracking = clean(item?.tracking || key).toUpperCase();
+      const trackingId = trackingKey(tracking);
+      if (!trackingId) return normalized;
+      normalized[trackingId] = {
+        tracking,
+        cep: normalizeCepDigits(item?.cep || ''),
+        city: clean(item?.city || ''),
+        bairro: clean(item?.bairro || ''),
+        createdAt: item?.createdAt || item?.updatedAt || '',
+        updatedAt: item?.updatedAt || item?.createdAt || '',
+        deleted: Boolean(item?.deleted)
+      };
+      return normalized;
+    }, {});
+  }
+
+  function loadAvulsoRegistry() {
+    try {
+      state.avulsoRegistry = normalizeAvulsoRegistry(JSON.parse(localStorage.getItem(AVULSO_KEY) || '{}'));
+    } catch (error) {
+      state.avulsoRegistry = {};
+    }
+  }
+
+  function persistAvulsoRegistry() {
+    localStorage.setItem(AVULSO_KEY, JSON.stringify(normalizedAvulsoRegistry()));
+  }
+
+  function normalizedAvulsoRegistry() {
+    return normalizeAvulsoRegistry(state.avulsoRegistry);
+  }
+
+  function avulsoEntries() {
+    const entries = new Map();
+    state.rows.forEach(row => {
+      if (!isAvulsoRow(row)) return;
+      const key = trackingKey(value(row, 'tracking'));
+      const registryItem = state.avulsoRegistry[key];
+      if (!key || entries.has(key) || registryItem?.deleted) return;
+      entries.set(key, {
+        key,
+        tracking: value(row, 'tracking'),
+        cep: cepOf(row),
+        city: value(row, 'city'),
+        bairro: value(row, 'bairro'),
+        status: statusOf(row),
+        createdAt: registryItem?.createdAt || row.__txfAvulsoCreatedAt || '',
+        row
+      });
+    });
+    return Array.from(entries.values())
+      .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
   }
 
   function normalizedManualCepRegistry() {
@@ -530,7 +1500,7 @@
     setManualCepMessage(`CEP ${cep} salvo para ${cidade} / ${bairro}.`, 'ok');
     renderAll();
     if (state.rows.length) scheduleCloudSave(700);
-    else setCloudStatus('CEP salvo neste navegador. Ele será aplicado quando existir uma importação carregada.', 'warn');
+    else setCloudStatus('CEP salvo neste navegador. Ele será salvo na nuvem após existir uma importação carregada.', 'warn');
   }
 
   function removeManualCepEntry(cep) {
@@ -649,11 +1619,7 @@
     els.cloudStatus.className = `cloud-status ${type}`.trim();
   }
 
-  function cloudPrefix() {
-    return CLOUD_STATE_ENABLED ? 'Nuvem' : 'Offline';
-  }
-
-  const CLOUD_SAVE_UNLOAD_MESSAGE = 'Aguarde o salvamento local para não perder os dados preenchidos.';
+  const CLOUD_SAVE_UNLOAD_MESSAGE = 'Aguarde o salvamento na nuvem para não perder os dados preenchidos.';
 
   function hasCloudSavePending() {
     return Boolean(cloudSaveTimer || cloudSaveInProgress || cloudSavePending || importInProgress);
@@ -666,6 +1632,8 @@
   function markCloudDirty() {
     localEditVersion += 1;
     cloudSavePending = true;
+    cloudRetryAttempt = 0;
+    lastCloudSaveError = '';
     return localEditVersion;
   }
 
@@ -676,153 +1644,6 @@
       event.returnValue = CLOUD_SAVE_UNLOAD_MESSAGE;
       return CLOUD_SAVE_UNLOAD_MESSAGE;
     });
-  }
-
-  function importEpochFromId(importId) {
-    const firstChunk = clean(importId).split('-')[0];
-    const epoch = Number(firstChunk);
-    return Number.isFinite(epoch) && epoch > 0 ? epoch : Date.now();
-  }
-
-  function buildLocalPayload() {
-    captureTreatmentRegistryFromRows();
-    return {
-      version: 4,
-      mode: CLOUD_STATE_ENABLED ? 'cloud-lh' : 'offline-lh',
-      importId: state.importId || '',
-      importEpoch: importEpochFromId(state.importId),
-      savedAt: new Date().toISOString(),
-      files: state.importFiles.slice(),
-      rows: normalizedCloudRows(),
-      damageRegistry: normalizedDamageRegistry(),
-      treatmentRegistry: normalizedTreatmentRegistry(),
-      manualCepRegistry: normalizedManualCepRegistry(),
-      history: normalizedHistory()
-    };
-  }
-
-  function openLocalStateDb() {
-    return new Promise((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') {
-        reject(new Error('IndexedDB indisponivel neste navegador.'));
-        return;
-      }
-      const request = indexedDB.open(LOCAL_DB_NAME, 1);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(LOCAL_DB_STORE)) db.createObjectStore(LOCAL_DB_STORE);
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error || new Error('Falha ao abrir IndexedDB.'));
-    });
-  }
-
-  async function writeLocalPayloadToDb(payload) {
-    const db = await openLocalStateDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(LOCAL_DB_STORE, 'readwrite');
-      tx.objectStore(LOCAL_DB_STORE).put(payload, LOCAL_STATE_KEY);
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        const error = tx.error || new Error('Falha ao salvar no IndexedDB.');
-        db.close();
-        reject(error);
-      };
-      tx.onabort = tx.onerror;
-    });
-  }
-
-  async function readLocalPayloadFromDb() {
-    const db = await openLocalStateDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(LOCAL_DB_STORE, 'readonly');
-      const request = tx.objectStore(LOCAL_DB_STORE).get(LOCAL_STATE_KEY);
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => reject(request.error || new Error('Falha ao ler IndexedDB.'));
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => {
-        const error = tx.error || new Error('Falha ao ler IndexedDB.');
-        db.close();
-        reject(error);
-      };
-      tx.onabort = tx.onerror;
-    });
-  }
-
-  async function deleteLocalPayloadFromDb() {
-    try {
-      const db = await openLocalStateDb();
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(LOCAL_DB_STORE, 'readwrite');
-        tx.objectStore(LOCAL_DB_STORE).delete(LOCAL_STATE_KEY);
-        tx.oncomplete = () => {
-          db.close();
-          resolve(true);
-        };
-        tx.onerror = () => {
-          const error = tx.error || new Error('Falha ao limpar IndexedDB.');
-          db.close();
-          reject(error);
-        };
-        tx.onabort = tx.onerror;
-      });
-    } catch (error) {
-      console.warn('deleteLocalPayloadFromDb', error);
-    }
-  }
-
-  async function writeLocalPayload(payload) {
-    try {
-      await writeLocalPayloadToDb(payload);
-      try {
-        localStorage.removeItem(LOCAL_STATE_KEY);
-        localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify({
-          version: payload.version,
-          mode: payload.mode,
-          savedAt: payload.savedAt,
-          files: payload.files,
-          storage: 'indexeddb'
-        }));
-      } catch (error) {
-        try { localStorage.removeItem(LOCAL_STATE_KEY); } catch (_) {}
-        console.warn('writeLocalPayload metadata', error);
-      }
-      return 'indexeddb';
-    } catch (dbError) {
-      console.warn('writeLocalPayloadToDb', dbError);
-      throw dbError;
-    }
-  }
-
-  async function readLocalPayload() {
-    try {
-      const payload = await readLocalPayloadFromDb();
-      if (payload?.rows?.length) return payload;
-    } catch (error) {
-      console.warn('readLocalPayloadFromDb', error);
-    }
-
-    try {
-      const rawPayload = localStorage.getItem(LOCAL_STATE_KEY);
-      const payload = rawPayload ? JSON.parse(rawPayload) : null;
-      if (payload?.storage === 'indexeddb') return null;
-      return payload;
-    } catch (error) {
-      console.warn('readLocalPayload', error);
-      return null;
-    }
-  }
-
-  function deleteLocalPayload() {
-    try {
-      localStorage.removeItem(LOCAL_STATE_KEY);
-    } catch (error) {
-      console.warn('deleteLocalPayload localStorage', error);
-    }
-    deleteLocalPayloadFromDb();
   }
 
   function repairVisibleText(root = document.body, force = false) {
@@ -879,8 +1700,14 @@
   }
 
   function clearSessionData() {
-    saveSession++;
-    cloudSavePending = false;
+    dailyScanQueue = null;
+    verifiedOwner = '';
+    resetScanResult();
+    driverDb = { byId: {}, byName: {} };
+    directoryOwner = '';
+    state.modalVisibleRows = [];
+    if (els.modal?.open) els.modal.close();
+    if (els.modalRows) els.modalRows.textContent = '';
     window.clearTimeout(cloudSaveTimer);
     window.clearTimeout(managerRefreshTimer);
     managerRefreshTimer = null;
@@ -898,17 +1725,19 @@
     state.actionPlanText = '';
     state.history = [];
     state.damageRegistry = {};
+    state.avulsoRegistry = {};
     state.treatmentRegistry = {};
     state.routeCity = '';
     state.routeCities = [];
     state.routeSelectionTouched = false;
     state.importId = '';
+    state.importedAt = '';
+    resetTrackingMap();
     state.importFiles = [];
     state.filters = { status: '', city: '', driver: '', scope: '' };
-    state.receivedMonitor = { city: '', cities: [], bairro: '', sort: 'desc', search: '' };
+    state.receivedMonitor = { city: '', bairro: '', sort: 'desc', search: '' };
     state.assignedMonitor = { city: '', bairro: '', sort: 'desc', search: '' };
-    state.socLhMonitor = { city: '', cities: [], bairro: '', sort: 'desc', search: '' };
-    state.lhTable = { cities: [], bairros: [], status: 'all' };
+    state.socLhMonitor = { city: '', bairro: '', sort: 'desc', search: '' };
     state.onHoldMonitor = { city: '', bairro: '', driver: '', sort: 'desc', search: '' };
     state.issues = [];
     try {
@@ -928,7 +1757,7 @@
 
   function setAuthUi(session) {
     document.body.classList.remove('auth-checking');
-    document.documentElement.classList.toggle('has-auth-session', Boolean(session));
+    if (!session && els.modal?.open) els.modal.close();
     document.body.classList.toggle('auth-locked', !session);
     els.authUserBtn?.classList.toggle('hidden', !session);
     els.logoutBtn?.classList.toggle('hidden', !session);
@@ -938,58 +1767,57 @@
   async function verifyAllowedUser(session) {
     const email = session?.user?.email?.toLowerCase();
     if (!email || !supabaseClient) return false;
-    try {
-      const { data, error } = await supabaseClient
-        .from('dashboard_allowed_users')
-        .select('email, active')
-        .eq('email', email)
-        .eq('active', true)
-        .maybeSingle();
-      if (!error && data?.active === true) return true;
-      if (error) console.warn('verifyAllowedUser cloud', error);
-    } catch (error) {
-      console.warn('verifyAllowedUser cloud', error);
+    const { data, error } = await supabaseClient
+      .from('dashboard_allowed_users')
+      .select('email')
+      .eq('email', email)
+      .maybeSingle();
+    if (error) {
+      throw error;
     }
-    return false;
-  }
-
-  function getAuthErrorMessage(error) {
-    const message = String(error?.message || '').toLowerCase();
-    if (message.includes('invalid login credentials')) {
-      return 'Email ou senha nao conferem no Supabase. Redefina a senha do usuario no Auth.';
-    }
-    if (message.includes('email not confirmed')) {
-      return 'Email ainda nao confirmado no Supabase Auth.';
-    }
-    if (message.includes('rate limit')) {
-      return 'Muitas tentativas de login. Aguarde alguns minutos e tente novamente.';
-    }
-    return 'Login recusado pelo Supabase. Confira email, senha e usuario ativo.';
+    return Boolean(data);
   }
 
   async function applySession(session) {
-    currentSession = session || null;
+    const revision = ++authRevision;
     if (!session) {
-      conference.stop();
+      currentSession = null;
       setAuthUi(null);
       clearSessionData();
       return;
     }
     setAuthMessage('Validando acesso...', '');
-    const allowed = await verifyAllowedUser(session);
-    if (!allowed) {
-      await supabaseClient.auth.signOut();
+    if (verifiedOwner && verifiedOwner !== session.user.email) {
       currentSession = null;
       setAuthUi(null);
       clearSessionData();
-      setAuthMessage('Usuário sem permissão nesta instalação.', 'error');
+    }
+    let allowed;
+    try {
+      allowed = await verifyAllowedUser(session);
+    } catch {
+      if (revision !== authRevision) return;
+      currentSession = null;
+      setAuthUi(null);
+      setAuthMessage('Não foi possível validar o acesso. Verifique sua conexão e entre novamente.', 'error');
       return;
     }
+    if (revision !== authRevision) return;
+    if (!allowed) {
+      currentSession = null;
+      setAuthUi(null);
+      clearSessionData();
+      setAuthMessage('Usuário sem permissão. Libere este e-mail no Supabase.', 'error');
+      await supabaseClient.auth.signOut();
+      return;
+    }
+    currentSession = session;
+    verifiedOwner = session.user.email;
+    await loadDriverDirectory(session, revision);
+    if (revision !== authRevision) return;
     setAuthUi(session);
     setAuthMessage('Acesso liberado.', 'ok');
-    conference.start(session.user.id);
-    if (appStarted && !state.rows.length && !cloudLoadInProgress) loadCloudState({ silent: true });
-    startApp();
+    await startApp();
   }
 
   async function handleAuthSubmit(event) {
@@ -1005,21 +1833,35 @@
       return;
     }
     setAuthMessage('Entrando...', '');
-    const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
     if (error) {
-      setAuthMessage(getAuthErrorMessage(error), 'error');
+      setAuthMessage('Login inválido ou usuário sem acesso.', 'error');
       console.warn('handleAuthSubmit', error);
       return;
     }
-    await applySession(data.session);
   }
 
   async function handleLogout() {
-    await supabaseClient?.auth.signOut();
+    if (hasCloudSavePending() && !window.confirm('Há alterações ainda não confirmadas na nuvem. Sair mesmo assim?')) return;
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) {
+      setCloudStatus('Não foi possível encerrar a sessão. Verifique sua conexão e tente novamente.', 'error');
+      return;
+    }
     currentSession = null;
     setAuthUi(null);
     clearSessionData();
-    setAuthMessage('Sessão encerrada.', '');
+    cachedTrackingMap = null;
+    trackingLocationLoadPromise = null;
+    state.manualCepRegistry = {};
+    let localCacheCleared = true;
+    try {
+      for (const key of [MANUAL_CEP_KEY, AVULSO_KEY, TRACKING_LOCATION_KEY]) localStorage.removeItem(key);
+      if (window.indexedDB) await writeTrackingLocationRegistryToDb({});
+    } catch {
+      localCacheCleared = false;
+    }
+    setAuthMessage(localCacheCleared ? 'Sessão encerrada.' : 'Sessão encerrada. Não foi possível limpar o cache local; em computador compartilhado, limpe os dados deste site.', '');
   }
 
   function cloudHeaders(extra = {}) {
@@ -1041,8 +1883,8 @@
         tracking: value(row, 'tracking'),
         status: statusOf(row),
         cep: cepOf(row),
-        city: value(row, 'city'),
-        bairro: value(row, 'bairro'),
+        city: raw(row, 'city'),
+        bairro: raw(row, 'bairro'),
         driverId: value(row, 'driverId'),
         driver: value(row, 'driver'),
         __file: row.__file || '',
@@ -1053,7 +1895,9 @@
         __txfStatusAction: latestStatusActionOf(row),
         __txfTreatmentUpdatedAt: treatmentRecord?.updatedAt || row.__txfTreatmentUpdatedAt || '',
         __txfDamage: row.__txfDamage || '',
-        __txfDamageCreatedAt: row.__txfDamageCreatedAt || ''
+        __txfDamageCreatedAt: row.__txfDamageCreatedAt || '',
+        __txfAvulso: row.__txfAvulso || '',
+        __txfAvulsoCreatedAt: row.__txfAvulsoCreatedAt || ''
       };
     });
   }
@@ -1094,6 +1938,7 @@
     return Object.fromEntries(Object.entries(state.treatmentRegistry || {}).map(([key, item]) => [key, {
       tracking: item.tracking || key,
       treatment: item.treatment || '',
+      ...(item.scanNotes ? { scanNotes: item.scanNotes } : {}),
       statusAction: item.statusAction || '',
       statusOverride: item.statusOverride || '',
       deleted: Boolean(item.deleted),
@@ -1139,6 +1984,11 @@
     return {
       tracking,
       treatment: clean(item.treatment || item.__txfTratativa || ''),
+      ...(Array.isArray(item.scanNotes) ? { scanNotes: item.scanNotes.flatMap(s => {
+        if (typeof s === 'string') return [s];
+        return s && typeof s.base === 'string' && typeof s.text === 'string' && s.base && s.text.startsWith(s.base + ' | ') && !/[\r\n]/.test(s.text)
+          ? [{ base: s.base, text: s.text }] : [];
+      }) } : {}),
       statusAction: clean(item.statusAction || item.__txfStatusAction || ''),
       statusOverride: clean(item.statusOverride || item.__txfStatusOverride || ''),
       deleted: Boolean(item.deleted),
@@ -1158,6 +2008,7 @@
       return {
         tracking: incoming.tracking || current.tracking,
         treatment: incoming.treatment || '',
+        ...(incoming.scanNotes ? { scanNotes: incoming.scanNotes } : {}),
         statusAction: incoming.statusAction || '',
         statusOverride: incoming.statusOverride || '',
         deleted: Boolean(incoming.deleted),
@@ -1165,9 +2016,11 @@
       };
     }
     if (incomingMs === currentMs && !current.deleted && !incoming.deleted) {
+      const annotated = incoming.scanNotes ? incoming : current.scanNotes ? current : null;
       return {
         tracking: current.tracking || incoming.tracking,
-        treatment: current.treatment || incoming.treatment || '',
+        treatment: annotated ? annotated.treatment : current.treatment || incoming.treatment || '',
+        ...(annotated ? { scanNotes: annotated.scanNotes } : {}),
         statusAction: current.statusAction || incoming.statusAction || '',
         statusOverride: current.statusOverride || incoming.statusOverride || '',
         deleted: false,
@@ -1225,39 +2078,118 @@
     return merged;
   }
 
+  function mergeAvulsoRegistries(...registries) {
+    const merged = {};
+    registries.forEach(registry => {
+      Object.entries(normalizeAvulsoRegistry(registry)).forEach(([key, incoming]) => {
+        const current = merged[key];
+        if (!current) {
+          merged[key] = incoming;
+          return;
+        }
+        const currentMs = registryDateMs(current.updatedAt);
+        const incomingMs = registryDateMs(incoming.updatedAt);
+        if (incomingMs > currentMs || (incomingMs === currentMs && incoming.deleted && !current.deleted)) {
+          merged[key] = incoming;
+        } else if (incomingMs === currentMs && !current.deleted && !incoming.deleted) {
+          merged[key] = {
+            ...current,
+            cep: current.cep || incoming.cep,
+            city: current.city || incoming.city,
+            bairro: current.bairro || incoming.bairro,
+            createdAt: current.createdAt || incoming.createdAt
+          };
+        }
+      });
+    });
+    return merged;
+  }
+
   function mergeManualCepRegistries(...registries) {
     return normalizeManualCepRegistry(Object.assign({}, ...registries.map(registry => registry || {})));
   }
 
-  async function fetchLatestCloudPayload() {
-    if (!currentSession?.access_token || !supabaseClient || !CLOUD_STATE_ENABLED) return null;
+  const CLOUD_PAYLOAD_ENCODING = 'gzip-base64-json-v1';
+  const CLOUD_COMPRESSION_THRESHOLD = 64 * 1024;
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  async function encodeCloudPayload(payload) {
+    const json = JSON.stringify(payload);
+    const bytes = new TextEncoder().encode(json);
+    if (bytes.byteLength < CLOUD_COMPRESSION_THRESHOLD) return payload;
+    if (typeof CompressionStream !== 'function') {
+      throw new Error('este navegador não oferece compactação gzip para salvar uma base grande');
+    }
+    const compressed = await new Response(
+      new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))
+    ).arrayBuffer();
+    return {
+      cloudPayloadEncoding: CLOUD_PAYLOAD_ENCODING,
+      data: bytesToBase64(new Uint8Array(compressed))
+    };
+  }
+
+  async function decodeCloudPayload(payload) {
+    if (payload?.cloudPayloadEncoding !== CLOUD_PAYLOAD_ENCODING) return payload;
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('este navegador não oferece descompactação gzip para abrir a base da nuvem');
+    }
+    const compressed = base64ToBytes(payload.data || '');
+    const json = await new Response(
+      new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'))
+    ).text();
+    const decoded = JSON.parse(json);
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+      throw new Error('o conteúdo compactado da nuvem está inválido');
+    }
+    return decoded;
+  }
+
+  async function fetchLatestCloudRecord() {
+    if (!currentSession?.access_token || !supabaseClient) return null;
     const { data, error } = await supabaseClient
       .from(CLOUD_TABLE)
       .select('payload,updated_at')
       .eq('id', CLOUD_ID)
-      .maybeSingle();
+      .limit(1);
     if (error) throw error;
-    if (data?.payload?.lhDrivers) {
-      Object.assign(driverDb, data.payload.lhDrivers.directory);
-      Object.assign(manualDriverCorrections, data.payload.lhDrivers.corrections);
-    }
-    return data?.payload || null;
+    if (!Array.isArray(data) || !data.length) return null;
+    return { ...data[0], payload: await decodeCloudPayload(data[0].payload) };
   }
 
-  async function upsertCloudPayload(payload) {
-    if (!currentSession?.access_token || !supabaseClient || !CLOUD_STATE_ENABLED) {
-      throw new Error('Sessão Supabase indisponível para salvamento em nuvem.');
-    }
-    const { data, error } = await supabaseClient.rpc('save_dashboard_state', {
-      p_id: CLOUD_ID,
-      p_payload: payload
-    });
-    if (error) throw error;
-    return data;
+  function cloudImportTimestamp(payload) {
+    if (Array.isArray(payload?.rows) && !payload.rows.length) return 0;
+    const timestamp = Date.parse(payload?.importedAt || payload?.savedAt || '');
+    return Number.isFinite(timestamp) ? timestamp : 0;
   }
 
-  function mergeProtectedDataFromPayload(payload, options = {}) {
+  function cloudImportIsNewer(payload, localImportedAt) {
+    const localTimestamp = Date.parse(localImportedAt || '') || 0;
+    return cloudImportTimestamp(payload) > localTimestamp;
+  }
+
+  function cloudRetryDelay(attempt) {
+    return CLOUD_SAVE_RETRY_DELAYS[attempt - 1] || 0;
+  }
+
+  async function mergeProtectedDataFromPayload(payload, options = {}) {
     if (!payload) return false;
+    mergeScanQueue(payload.dailyScanQueue);
     const cloudRows = Array.isArray(payload.rows) ? payload.rows : [];
     const remoteTreatments = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(cloudRows),
@@ -1269,30 +2201,45 @@
       payload.damageRegistry || {},
       state.damageRegistry || {}
     );
+    state.avulsoRegistry = mergeAvulsoRegistries(
+      buildAvulsoRegistryFromRows(cloudRows),
+      payload.avulsoRegistry || {},
+      state.avulsoRegistry || {}
+    );
+    persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
+    await restoreTrackingMap(payload);
     if (options.applyToRows && state.rows.length) {
       applyManualCepRegistryToRows();
       applyDamageRegistryToRows();
+      applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
+      matchWaitingScans();
     }
     return true;
   }
 
   async function syncProtectedDataFromCloud(options = {}) {
-    if (!currentSession?.access_token || !supabaseClient || !CLOUD_STATE_ENABLED) return true;
+    if (!currentSession?.access_token || !supabaseClient) {
+      return options.returnPayload ? { ok: false, payload: null, updatedAt: '' } : true;
+    }
+    const owner = verifiedOwner;
     try {
-      const payload = await fetchLatestCloudPayload();
-      if (payload) mergeProtectedDataFromPayload(payload, options);
-      return true;
+      const record = await fetchLatestCloudRecord();
+      if (verifiedOwner !== owner || !currentSession?.access_token) throw new Error('Sessão alterada durante a sincronização.');
+      const payload = record?.payload || null;
+      if (payload) await mergeProtectedDataFromPayload(payload, options);
+      return options.returnPayload ? { ok: true, payload, updatedAt: record?.updated_at || '' } : true;
     } catch (error) {
       console.warn('syncProtectedDataFromCloud', error);
-      if (!options.silent) setCloudStatus('Nuvem: não foi possível sincronizar tratativas salvas.', 'error');
-      return false;
+      if (!options.silent) setCloudStatus('Nuvem: não foi possível sincronizar tratativas antes de salvar.', 'error');
+      return options.returnPayload ? { ok: false, payload: null } : false;
     }
   }
 
-  function applyCloudRows(payload) {
+  async function applyCloudRows(payload) {
+    mergeScanQueue(payload?.dailyScanQueue);
     const rows = Array.isArray(payload?.rows) ? payload.rows : [];
     state.rows = rows;
     state.headers = ['tracking', 'status', 'cep', 'city', 'bairro', 'driverId', 'driver'];
@@ -1311,15 +2258,26 @@
       payload?.damageRegistry || {},
       state.damageRegistry || {}
     );
+    state.avulsoRegistry = mergeAvulsoRegistries(
+      buildAvulsoRegistryFromRows(rows),
+      payload?.avulsoRegistry || {},
+      state.avulsoRegistry || {}
+    );
+    persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload?.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
+    const scope = rows.length ? payload?.importedAt || payload?.savedAt || '' : '';
+    state.importedAt = scope;
+    reapplyDayMap();
+    await restoreTrackingMap(payload);
     state.treatmentRegistry = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(rows),
       payload?.treatmentRegistry || {},
       state.treatmentRegistry || {}
     );
-    state.importFiles = Array.isArray(payload?.files) ? payload.files : ['LH salva'];
-    state.importId = payload?.importId || `cloud-${Date.now()}`;
+    state.importFiles = Array.isArray(payload?.files) ? payload.files : ['importação salva na nuvem'];
+    state.importId = `cloud-${payload?.savedAt || Date.now()}`;
+    resetScanResult();
     state.routeCities = [];
     state.routeCity = '';
     state.routeSelectionTouched = false;
@@ -1327,29 +2285,60 @@
     ensureRowIds();
     applyManualCepRegistryToRows();
     applyDamageRegistryToRows();
+    applyAvulsoRegistryToRows();
     applyTreatmentRegistryToRows();
+    const matched = matchWaitingScans();
     clearFilters();
     renderAll();
+    return matched;
   }
 
   function friendlyCloudError(error) {
     const raw = clean(error?.message || error?.details || error?.hint || String(error || 'erro desconhecido'));
     if (!raw) return 'erro desconhecido';
-    if (raw.toLowerCase().includes('quota') || raw.toLowerCase().includes('exceeded')) return 'limite de armazenamento do navegador atingido';
+    if (/statement timeout|canceling statement/i.test(raw)) return 'tempo limite do Supabase ao gravar os dados';
     if (raw.includes('row-level security') || raw.includes('42501')) return 'permissão RLS bloqueou o salvamento';
     if (raw.includes('JWT') || raw.includes('expired')) return 'sessão expirada, saia e entre novamente';
-    if (raw.includes('payload') || raw.includes('too large') || raw.includes('413')) return 'arquivo muito grande para salvar no navegador';
-    if (raw.includes('does not exist')) return 'dados salvos não encontrados';
+    if (raw.includes('payload') || raw.includes('too large') || raw.includes('413')) return 'arquivo muito grande para salvar na nuvem';
+    if (raw.includes('does not exist')) return 'tabela ou coluna não encontrada no Supabase';
     return raw.length > 180 ? `${raw.slice(0, 180)}...` : raw;
   }
 
-  async function saveCloudState(attempt = 0) {
-    if (cloudSaveInProgress) return false;
-    if (!state.rows.length) {
+  function hasDataToSave() {
+    return Boolean(state.rows.length || Object.keys(state.avulsoRegistry || {}).length ||
+      Object.keys(state.trackingLocationRegistry || {}).length || todaysScanQueue().entries.size);
+  }
+
+  async function saveCloudState() {
+    if (importInProgress) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = null;
+      cloudSavePending = true;
+      setCloudStatus('Nuvem: aguardando a importação terminar antes de salvar.', 'warn');
+      return false;
+    }
+    if (cloudSaveInProgress) {
+      cloudSavePending = true;
+      setCloudStatus('Nuvem: já existe um salvamento em andamento. Aguarde finalizar.', 'warn');
+      return false;
+    }
+    if (!currentSession?.access_token) {
       window.clearTimeout(cloudSaveTimer);
       cloudSaveTimer = null;
       cloudSavePending = false;
-      setCloudStatus(`${cloudPrefix()}: importe a LH do dia antes de salvar.`, 'warn');
+      setCloudStatus('Nuvem: entre com login para salvar.', 'warn');
+      return false;
+    }
+    if (!hasDataToSave()) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = null;
+      cloudSavePending = false;
+      setCloudStatus('Nuvem: não há dados para salvar.', 'warn');
+      return false;
+    }
+    if (!supabaseClient) {
+      cloudSavePending = true;
+      setCloudStatus('Nuvem: conexão Supabase não carregou. Dados ainda não foram salvos.', 'error');
       return false;
     }
 
@@ -1358,70 +2347,146 @@
     cloudSaveInProgress = true;
     cloudSavePending = false;
     const saveStartedVersion = localEditVersion;
-    const session = saveSession;
-    let retryDelay = 0;
-    let failed = false;
+    const saveOwner = verifiedOwner;
+    let expectedImportId = state.importId;
+    let retryFailure = false;
 
     try {
-      if (CLOUD_STATE_ENABLED) {
-        setCloudStatus('Nuvem: sincronizando últimas tratativas antes de salvar...', 'warn');
-        await syncProtectedDataFromCloud({ silent: true, applyToRows: true });
-        if (session !== saveSession) return false;
+      if (!state.rows.length) {
+        const latestRecord = await fetchLatestCloudRecord();
+        if (!currentSession || verifiedOwner !== saveOwner) return false;
+        if (importInProgress || expectedImportId !== state.importId) {
+          cloudSavePending = true;
+          return false;
+        }
+        if (latestRecord?.payload?.rows?.length) {
+          await applyCloudRows(latestRecord.payload);
+          expectedImportId = state.importId;
+        }
       }
-      const payload = buildLocalPayload();
-      if (CLOUD_STATE_ENABLED) {
-        setCloudStatus('Nuvem: salvando LH, tratativas e avarias...', 'warn');
-        await upsertCloudPayload(payload);
-        if (session !== saveSession) return false;
+      captureTreatmentRegistryFromRows();
+      setCloudStatus('Nuvem: sincronizando tratativas antes de salvar...', 'warn');
+      const syncResult = await syncProtectedDataFromCloud({ silent: true, applyToRows: false, returnPayload: true });
+      if (!syncResult.ok) {
+        retryFailure = true;
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: salvamento cancelado para evitar perda de tratativas. Tente novamente.', 'error');
+        return false;
       }
-      let localSaved = true;
-      try {
-        await writeLocalPayload(payload);
-      } catch (localError) {
-        if (!CLOUD_STATE_ENABLED) throw localError;
-        localSaved = false;
+
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: importação alterada durante a sincronização. A nova base será salva em seguida.', 'warn');
+        return false;
       }
-      if (session !== saveSession) return false;
+
+      if (syncResult.payload && cloudImportIsNewer(syncResult.payload, state.importedAt)) {
+        await applyCloudRows(syncResult.payload);
+        expectedImportId = state.importId;
+        setCloudStatus('Nuvem: encontrei uma importação mais recente e carreguei essa base antes de salvar.', 'warn');
+      }
+
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: importação alterada durante a sincronização. A nova base será salva em seguida.', 'warn');
+        return false;
+      }
+
+      applyTreatmentRegistryToRows();
+      if (matchWaitingScans()) renderAll();
+      const payload = {
+        version: 3,
+        savedAt: new Date().toISOString(),
+        importedAt: state.importedAt || (state.rows.length ? new Date().toISOString() : ''),
+        files: state.importFiles.slice(),
+        rows: normalizedCloudRows(),
+        damageRegistry: normalizedDamageRegistry(),
+        avulsoRegistry: normalizedAvulsoRegistry(),
+        treatmentRegistry: normalizedTreatmentRegistry(),
+        dailyScanQueue: scanQueuePayload(),
+        manualCepRegistry: normalizedManualCepRegistry(),
+        trackingLocationRegistry: currentDayMap()?.registry || {},
+        trackingMapDay: trackingDay(state.importedAt),
+        trackingMapUpdatedAt: state.trackingMapUpdatedAt,
+        history: normalizedHistory()
+      };
+
+      setCloudStatus('Nuvem: compactando e salvando última importação...', 'warn');
+      const cloudPayload = await encodeCloudPayload(payload);
+      if (!currentSession || verifiedOwner !== saveOwner) return false;
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        return false;
+      }
+      const stateUpdate = { payload: cloudPayload, updated_at: payload.savedAt };
+      let saveRequest = supabaseClient.from(CLOUD_TABLE);
+      if (syncResult.updatedAt) {
+        saveRequest = saveRequest
+          .update(stateUpdate)
+          .eq('id', CLOUD_ID)
+          .eq('updated_at', syncResult.updatedAt);
+      } else {
+        saveRequest = saveRequest.insert({ id: CLOUD_ID, ...stateUpdate });
+      }
+      const { data: savedRecord, error } = await saveRequest
+        .select('id,updated_at')
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!currentSession || verifiedOwner !== saveOwner) return false;
+      if (importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        return false;
+      }
+      if (!savedRecord) {
+        const latestRecord = await fetchLatestCloudRecord();
+        if (importInProgress) {
+          cloudSavePending = true;
+          return false;
+        }
+        if (latestRecord?.payload && cloudImportIsNewer(latestRecord.payload, state.importedAt)) {
+          await applyCloudRows(latestRecord.payload);
+        }
+        retryFailure = true;
+        cloudSavePending = true;
+        setCloudStatus('Nuvem: outra alteração foi salva antes desta. Atualizei a base e vou sincronizar novamente.', 'warn');
+        return false;
+      }
+      cloudRetryAttempt = 0;
+      lastCloudSaveError = '';
+      state.importedAt = payload.importedAt;
       lastCloudSavedVersion = Math.max(lastCloudSavedVersion, saveStartedVersion);
       if (localEditVersion > saveStartedVersion) {
         cloudSavePending = true;
-        setCloudStatus(`${cloudPrefix()}: salvamento concluído. Salvando alterações recentes...`, 'warn');
-      } else if (!localSaved) {
-        setCloudStatus('Nuvem: LH salva. Cópia local indisponível.', 'warn');
+        setCloudStatus('Nuvem: salvamento concluído. Enviando alterações feitas durante o salvamento...', 'warn');
       } else {
-        setCloudStatus(`${cloudPrefix()}: última LH salva em ${new Date(payload.savedAt).toLocaleString('pt-BR')}.`, 'ok');
+        setCloudStatus(`Nuvem: última importação salva em ${new Date(payload.savedAt).toLocaleString('pt-BR')}.`, 'ok');
       }
       return true;
     } catch (error) {
-      if (session !== saveSession) return false;
-      failed = true;
+      retryFailure = true;
+      cloudSavePending = true;
       const details = friendlyCloudError(error);
-      let backup = 'Sem cópia local. Não feche a aba.';
-      try {
-        await writeLocalPayload(buildLocalPayload());
-        backup = 'Cópia local salva.';
-      } catch (localError) {
-        console.warn('saveCloudState local fallback', localError);
-      }
-      if (session !== saveSession) return false;
-      const timeout = error?.code === '57014' || /statement timeout/i.test(details);
-      if (CLOUD_STATE_ENABLED && timeout) retryDelay = [5000, 15000][attempt] || 0;
-      if (retryDelay) {
-        setCloudStatus(`Nuvem: tempo limite atingido. ${backup} Nova tentativa em ${retryDelay / 1000} s.`, 'warn');
-      } else {
-        setCloudStatus(`${cloudPrefix()}: falha ao salvar (${details}). ${backup} Tente salvar novamente.`, 'error');
-      }
+      lastCloudSaveError = details;
+      setCloudStatus(`Nuvem: erro ao salvar: ${details}. Dados ainda não foram confirmados na nuvem.`, 'error');
       console.warn('saveCloudState', error);
       return false;
     } finally {
       cloudSaveInProgress = false;
+      if (retryFailure) cloudRetryAttempt += 1;
       const hasEditsAfterSaveStarted = localEditVersion > saveStartedVersion;
-      if ((cloudSavePending || hasEditsAfterSaveStarted || retryDelay) && state.rows.length) {
+      if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && hasDataToSave() && currentSession?.access_token && supabaseClient) {
         cloudSavePending = true;
         window.clearTimeout(cloudSaveTimer);
-        cloudSaveTimer = window.setTimeout(() => saveCloudState(retryDelay && !hasEditsAfterSaveStarted ? attempt + 1 : 0), retryDelay || 900);
-      } else if (failed && session === saveSession) {
-        cloudSavePending = true;
+        if (!importInProgress) {
+          const retryDelay = retryFailure ? cloudRetryDelay(cloudRetryAttempt) : 900;
+          if (retryDelay) {
+            cloudSaveTimer = window.setTimeout(() => saveCloudState(), retryDelay);
+          } else {
+            const lastError = lastCloudSaveError ? ` Último erro: ${lastCloudSaveError}.` : '';
+            setCloudStatus(`Nuvem: salvamento automático pausado após 4 falhas.${lastError} Clique em salvar na nuvem para tentar novamente.`, 'error');
+          }
+        }
       } else {
         clearCloudSavePendingFlag();
       }
@@ -1429,41 +2494,54 @@
   }
 
   function scheduleCloudSave(delay = 900, options = {}) {
-    if (!state.rows.length) return;
+    if (!currentSession?.access_token || !hasDataToSave()) return;
     if (options.markDirty !== false) markCloudDirty();
     else cloudSavePending = true;
     window.clearTimeout(cloudSaveTimer);
     if (cloudSaveInProgress) {
-      setCloudStatus(`${cloudPrefix()}: salvamento em andamento. Novas alterações entram no próximo envio.`, 'warn');
+      setCloudStatus('Nuvem: salvamento em andamento. Novas alterações entrarão no próximo envio.', 'warn');
       return;
     }
     cloudSaveTimer = window.setTimeout(() => saveCloudState(), delay);
   }
 
   async function loadCloudState(options = {}) {
+    if (!currentSession?.access_token) {
+      if (!options.silent) setCloudStatus('Nuvem: entre com login para carregar.', 'warn');
+      return false;
+    }
     if (cloudLoadInProgress) return false;
+    if (hasCloudSavePending()) {
+      if (!options.silent) setCloudStatus('Nuvem: mantive os dados atuais porque há importação ou alterações locais pendentes.', 'warn');
+      return false;
+    }
     cloudLoadInProgress = true;
-    const beforeImport = state.importId;
-    if (!options.silent) setCloudStatus(`${cloudPrefix()}: carregando última LH salva...`, 'warn');
+    const loadStartedVersion = localEditVersion;
+    const loadSessionToken = currentSession.access_token;
+    if (!options.silent) setCloudStatus('Nuvem: carregando última importação...', 'warn');
     try {
-      let payload = null;
-      if (CLOUD_STATE_ENABLED) {
-        payload = await fetchLatestCloudPayload();
-        if (!payload?.rows?.length) payload = null;
-      }
-      if (!payload) payload = await readLocalPayload();
-      if (!payload) {
-        if (!options.silent) setCloudStatus(`${cloudPrefix()}: nenhuma LH salva ainda.`, 'warn');
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/${CLOUD_TABLE}?id=eq.${encodeURIComponent(CLOUD_ID)}&select=payload,updated_at`, {
+        headers: cloudHeaders()
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const data = await response.json();
+      const payload = data.length ? await decodeCloudPayload(data[0].payload) : null;
+      if (importInProgress || localEditVersion !== loadStartedVersion || hasCloudSavePending() || currentSession?.access_token !== loadSessionToken) {
+        if (!options.silent) setCloudStatus('Nuvem: mantive os dados atuais porque houve uma alteração local durante o carregamento.', 'warn');
         return false;
       }
-      if (state.importId !== beforeImport || importInProgress || !currentSession) return false;
-      applyCloudRows(payload);
-      const savedAt = payload?.savedAt;
-      setCloudStatus(`${cloudPrefix()}: LH carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
-      setView(options.openDashboard ? 'dashboard' : activeViewId(), { persist: false });
+      if (!data.length) {
+        if (!options.silent) setCloudStatus('Nuvem: nenhuma importação salva ainda.', 'warn');
+        return false;
+      }
+      const matched = await applyCloudRows(payload);
+      const savedAt = data[0].updated_at || payload?.savedAt;
+      setCloudStatus(`Nuvem: importação carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
+      if (matched) scheduleCloudSave(900);
+      if (options.openDashboard) setView('dashboard', { persist: false });
       return true;
     } catch (error) {
-      setCloudStatus(options.silent ? 'Nuvem: pronta para importar a LH do dia.' : 'Nuvem: não foi possível carregar a LH salva.', options.silent ? 'warn' : 'error');
+      setCloudStatus(options.silent ? 'Nuvem: configure a tabela para carregar dados compartilhados.' : 'Nuvem: não foi possível carregar. Confira a tabela do Supabase.', options.silent ? 'warn' : 'error');
       console.warn('loadCloudState', error);
       return false;
     } finally {
@@ -1529,6 +2607,7 @@
     const recordMs = registryDateMs(record.updatedAt);
     if (recordMs >= rowMs) {
       if (record.deleted) return '';
+      if (record.scanNotes) return clean(record.treatment || fallback);
       return clean(record.treatment || rowTreatment || fallback);
     }
     return rowTreatment || clean(fallback);
@@ -1547,35 +2626,8 @@
     return rowAction;
   }
 
-  const brOf = row => trackingKey(value(row, 'tracking'));
-  const conference = createConference({
-    db: supabaseClient, table: CLOUD_TABLE, id: CLOUD_ID, openDb: openLocalStateDb,
-    store: LOCAL_DB_STORE, enabled: CLOUD_STATE_ENABLED, rows: () => state.rows,
-    brOf, statusOf, html, number, prepare: prepareImportFiles, icons: refreshIcons, active: activeViewId,
-    info: row => ({city:value(row,'city'), manual:latestTreatmentOf(row)}),
-    drivers: data => {
-      if (data) {
-        Object.assign(driverDb, data.directory);
-        Object.assign(manualDriverCorrections, data.corrections);
-      }
-    },
-    refresh: () => {
-      if (!appStarted) return;
-      if (els.modal.open) renderModalRows();
-      if (activeViewId() === 'received') renderReceivedMonitor();
-      if (activeViewId() === 'soc-lh') renderSocLhMonitor();
-      renderDamageView();
-    }
-  });
-
-  function combinedTreatment(row, fallback = '') {
-    const automatic = conference.annotate(brOf(row));
-    const manual = latestTreatmentOf(row);
-    return [automatic, manual && automatic ? 'Tratativa manual: ' + manual : manual || fallback].filter(Boolean).join('\n\n');
-  }
-
   function treatmentOrActionOf(row, fallback = '') {
-    return combinedTreatment(row, latestStatusActionOf(row) || clean(fallback));
+    return latestTreatmentOf(row) || latestStatusActionOf(row) || clean(fallback);
   }
 
   function ensureRowIds() {
@@ -1595,6 +2647,24 @@
           bairro: row.bairro || '',
           treatment: latestTreatmentOf(row, 'Avaria registrada'),
           createdAt: row.__txfDamageCreatedAt || ''
+        };
+      }
+      return registry;
+    }, {});
+  }
+
+  function buildAvulsoRegistryFromRows(rows) {
+    return rows.filter(row => row.__txfAvulso).reduce((registry, row) => {
+      const key = trackingKey(row.tracking || row.__tracking || row.__txfTracking || row.tracking_code || value(row, 'tracking') || '');
+      if (key) {
+        registry[key] = {
+          tracking: key,
+          cep: row.cep || '',
+          city: row.city || '',
+          bairro: row.bairro || '',
+          createdAt: row.__txfAvulsoCreatedAt || '',
+          updatedAt: row.__txfAvulsoCreatedAt || '',
+          deleted: false
         };
       }
       return registry;
@@ -1628,6 +2698,23 @@
     });
   }
 
+  function applyAvulsoRegistryToRows() {
+    state.rows.forEach(row => {
+      const key = trackingKey(value(row, 'tracking'));
+      const registryItem = state.avulsoRegistry[key];
+      if (!registryItem || registryItem.deleted) {
+        delete row.__txfAvulso;
+        delete row.__txfAvulsoCreatedAt;
+        return;
+      }
+      row.__txfAvulso = '1';
+      row.__txfAvulsoCreatedAt = registryItem.createdAt || row.__txfAvulsoCreatedAt || '';
+      if (!registryItem.cep) registryItem.cep = cepOf(row);
+      if (!registryItem.city) registryItem.city = value(row, 'city');
+      if (!registryItem.bairro) registryItem.bairro = value(row, 'bairro');
+    });
+  }
+
   function rememberTreatment(row, options = {}) {
     const key = trackingKey(value(row, 'tracking'));
     if (!key) return;
@@ -1635,6 +2722,9 @@
     const statusAction = clean(row.__txfStatusAction || '');
     const statusOverride = row.__txfStatusOverride || '';
     const existing = state.treatmentRegistry[key] || {};
+    const priorScans = options.scanNotes ?? existing.scanNotes;
+    const lines = priorScans?.length ? new Set(treatment.split(/\r?\n/)) : null;
+    const scanNotes = priorScans?.filter(item => lines.has(managedScanText(item)));
     const deleted = !treatment && !statusAction && !statusOverride;
     const changed = !existing.updatedAt
       || existing.treatment !== treatment
@@ -1642,12 +2732,13 @@
       || existing.statusOverride !== statusOverride
       || Boolean(existing.deleted) !== deleted;
     const updatedAt = options.forceTouch || changed
-      ? new Date().toISOString()
+      ? new Date(Math.max(Date.now(), registryDateMs(existing.updatedAt) + 1, registryDateMs(row.__txfTreatmentUpdatedAt) + 1)).toISOString()
       : (existing.updatedAt || row.__txfTreatmentUpdatedAt || '');
 
     state.treatmentRegistry[key] = {
       tracking: key,
       treatment: deleted ? '' : treatment,
+      ...(scanNotes ? { scanNotes } : {}),
       statusAction: deleted ? '' : statusAction,
       statusOverride: deleted ? '' : statusOverride,
       deleted,
@@ -1677,7 +2768,7 @@
         row.__txfTreatmentUpdatedAt = registryItem.updatedAt || row.__txfTreatmentUpdatedAt || '';
         return;
       }
-      if (registryItem.treatment) row.__txfTratativa = registryItem.treatment;
+      if (registryItem.treatment || registryItem.scanNotes) row.__txfTratativa = registryItem.treatment;
       if (registryItem.statusAction) row.__txfStatusAction = registryItem.statusAction;
       const registryOverride = registryItem.statusAction === 'Criado AT' ? 'Hub_Assigned' : registryItem.statusOverride;
       if (registryOverride && (isReceived(realStatus) || isSocLH(realStatus))) {
@@ -1689,6 +2780,10 @@
 
   function isDamageRow(row) {
     return Boolean(row.__txfDamage);
+  }
+
+  function isAvulsoRow(row) {
+    return Boolean(row.__txfAvulso);
   }
 
   function detectColumns(rows) {
@@ -1703,10 +2798,6 @@
 
   function findColumn(keys, type, hints) {
     const normalized = keys.map(key => ({ key, low: low(key) }));
-    if (type === 'tracking') {
-      const slsColumn = normalized.find(item => item.low.includes('sls') && item.low.includes('tracking'));
-      if (slsColumn) return slsColumn.key;
-    }
     const exact = normalized.find(item => hints.some(hint => item.low === hint));
     if (exact) return exact.key;
     if (type === 'driver') {
@@ -1914,173 +3005,6 @@
     select.value = Array.from(select.options).some(option => option.value === current) ? current : '';
   }
 
-  function selectedCities(monitor) {
-    if (Array.isArray(monitor.cities)) return monitor.cities.filter(Boolean);
-    return monitor.city ? [monitor.city] : [];
-  }
-
-  function pruneSelectedCities(monitor, cityOptions) {
-    const allowed = new Set(cityOptions);
-    const current = selectedCities(monitor).filter(city => allowed.has(city));
-    monitor.cities = current;
-    monitor.city = '';
-    return current;
-  }
-
-  function citySelectionMatches(row, monitor) {
-    const cities = selectedCities(monitor);
-    return !cities.length || cities.includes(value(row, 'city'));
-  }
-
-  function captureMultiSelectRenderState(container) {
-    const details = container?.querySelector('details');
-    const options = container?.querySelector('.multi-select-options');
-    return {
-      wasOpen: Boolean(details?.open),
-      scrollTop: options?.scrollTop || 0
-    };
-  }
-
-  function restoreMultiSelectRenderState(container, renderState) {
-    if (!container || !renderState?.wasOpen) return;
-    const options = container.querySelector('.multi-select-options');
-    if (options) options.scrollTop = renderState.scrollTop || 0;
-  }
-
-  function renderCityMultiSelect(container, scope, cityOptions, selected) {
-    if (!container) return;
-    const renderState = captureMultiSelectRenderState(container);
-    const selectedSet = new Set(selected);
-    const allSelected = selectedSet.size === 0;
-    const summary = allSelected
-      ? 'Todas'
-      : selected.length === 1
-        ? selected[0]
-        : `${number(selected.length)} cidades selecionadas`;
-    const detail = allSelected ? `${number(cityOptions.length)} cidades` : 'Filtro ativo';
-
-    container.innerHTML = `
-      <details class="multi-select-box"${renderState.wasOpen ? ' open' : ''}>
-        <summary>
-          <span>${html(summary)}</span>
-          <small>${html(detail)}</small>
-        </summary>
-        <div class="multi-select-options">
-          <label class="multi-select-option all">
-            <input type="checkbox" data-city-multi-all="${html(scope)}" ${allSelected ? 'checked' : ''}>
-            <span>Todas</span>
-          </label>
-          ${cityOptions.map(city => `
-            <label class="multi-select-option">
-              <input type="checkbox" data-city-multi="${html(scope)}" value="${html(city)}" ${selectedSet.has(city) ? 'checked' : ''}>
-              <span>${html(city)}</span>
-            </label>
-          `).join('')}
-        </div>
-      </details>
-    `;
-    restoreMultiSelectRenderState(container, renderState);
-  }
-
-  function selectedBairros(monitor) {
-    if (Array.isArray(monitor.bairros)) return monitor.bairros.filter(Boolean);
-    return monitor.bairro ? [monitor.bairro] : [];
-  }
-
-  function pruneSelectedBairros(monitor, bairroOptions) {
-    const allowed = new Set(bairroOptions);
-    const current = selectedBairros(monitor).filter(bairro => allowed.has(bairro));
-    monitor.bairros = current;
-    monitor.bairro = '';
-    return current;
-  }
-
-  function bairroSelectionMatches(row, monitor) {
-    const bairros = selectedBairros(monitor);
-    return !bairros.length || bairros.includes(value(row, 'bairro'));
-  }
-
-  function renderLhBairroMultiSelect(container, bairroOptions, selected) {
-    if (!container) return;
-    const renderState = captureMultiSelectRenderState(container);
-    const selectedSet = new Set(selected);
-    const allSelected = selectedSet.size === 0;
-    const summary = allSelected
-      ? 'Todos'
-      : selected.length === 1
-        ? selected[0]
-        : `${number(selected.length)} bairros selecionados`;
-    const detail = allSelected ? `${number(bairroOptions.length)} bairros` : 'Filtro ativo';
-
-    container.innerHTML = `
-      <details class="multi-select-box"${renderState.wasOpen ? ' open' : ''}>
-        <summary>
-          <span>${html(summary)}</span>
-          <small>${html(detail)}</small>
-        </summary>
-        <div class="multi-select-options">
-          <label class="multi-select-option all">
-            <input type="checkbox" data-lh-bairro-multi-all ${allSelected ? 'checked' : ''}>
-            <span>Todos</span>
-          </label>
-          ${bairroOptions.map(bairro => `
-            <label class="multi-select-option">
-              <input type="checkbox" data-lh-bairro-multi value="${html(bairro)}" ${selectedSet.has(bairro) ? 'checked' : ''}>
-              <span>${html(bairro)}</span>
-            </label>
-          `).join('')}
-        </div>
-      </details>
-    `;
-    restoreMultiSelectRenderState(container, renderState);
-  }
-
-  function monitorForCityMulti(scope) {
-    if (scope === 'received') return state.receivedMonitor;
-    if (scope === 'soc-lh') return state.socLhMonitor;
-    if (scope === 'lh-table') return state.lhTable;
-    return null;
-  }
-
-  function renderCityMultiScope(scope) {
-    if (scope === 'received') renderReceivedMonitor();
-    if (scope === 'soc-lh') renderSocLhMonitor();
-    if (scope === 'lh-table') renderLhTable();
-  }
-
-  function updateCityMultiSelection(scope, city, checked, all = false) {
-    const monitor = monitorForCityMulti(scope);
-    if (!monitor) return;
-    if (all) {
-      monitor.cities = [];
-      monitor.city = '';
-    } else {
-      const selected = new Set(selectedCities(monitor));
-      if (checked) selected.add(city);
-      else selected.delete(city);
-      monitor.cities = Array.from(selected);
-      monitor.city = '';
-    }
-    monitor.bairro = '';
-    if (Array.isArray(monitor.bairros)) monitor.bairros = [];
-    renderCityMultiScope(scope);
-  }
-
-  function updateLhBairroSelection(bairro, checked, all = false) {
-    if (!state.lhTable) state.lhTable = { cities: [], bairros: [], status: 'all' };
-    if (all) {
-      state.lhTable.bairros = [];
-      state.lhTable.bairro = '';
-    } else {
-      const selected = new Set(selectedBairros(state.lhTable));
-      if (checked) selected.add(bairro);
-      else selected.delete(bairro);
-      state.lhTable.bairros = Array.from(selected);
-      state.lhTable.bairro = '';
-    }
-    renderLhTable();
-  }
-
   function clearFilters() {
     state.filters = { status: '', city: '', driver: '', scope: '' };
   }
@@ -2109,8 +3033,7 @@
       id: record?.id || id || '',
       name: driverName,
       vehicleType: record?.vehicleType || '',
-      licensePlate: record?.licensePlate || '',
-      city: record?.city || value(row, 'city'),
+      get city() { return record?.city || value(row, 'city'); },
       known: Boolean(record)
     };
   }
@@ -2132,9 +3055,10 @@
       const fallback = type === 'city' ? 'Sem cidade' : 'Sem bairro';
       const mappedValue = mapped[type === 'city' ? 'cidade' : 'bairro'] || '';
       const rawValue = raw(row, type);
+      const trackingValue = state.trackingLocationRegistry?.[trackingLocationKey(value(row, 'tracking'))]?.[type] || '';
       if (state.manualCepRegistry?.[cep] && mappedValue) return mappedValue;
-      if (rawValue && rawValue !== fallback) return rawValue;
-      return mappedValue || rawValue || fallback;
+      if (hasLocationValue(rawValue, fallback)) return rawValue;
+      return trackingValue || mappedValue || rawValue || fallback;
     }
     if (type === 'driver') return driverInfo(row).name;
     if (type === 'driverId') return driverInfo(row).id || 'Sem ID';
@@ -2149,13 +3073,9 @@
   }
 
   function statusOf(row) {
-    const rawStatus = row.__txfStatusOverride || value(row, 'status') || row.__sheet || row.__file;
-    if (statusCache.has(rawStatus)) return statusCache.get(rawStatus);
-    const normalized = normalizeStatus(rawStatus);
-    if (statusCache.size < 256) statusCache.set(rawStatus, normalized);
-    return normalized;
+    if (row.__txfStatusOverride) return normalizeStatus(row.__txfStatusOverride);
+    return normalizeStatus(value(row, 'status') || row.__sheet || row.__file);
   }
-  const statusCache = new Map();
 
   function groupKey(parts) {
     return parts.map(part => clean(part).replaceAll('|', '/')).join('|');
@@ -2165,14 +3085,32 @@
     map.set(key, (map.get(key) || 0) + amount);
   }
 
+  function isOtherStatus(status) {
+    const normalized = normalizeStatus(status);
+    const primaryStatuses = new Set([
+      'Delivered',
+      'Delivering',
+      'Hub_Received',
+      'Return_Hub_Received',
+      'Hub_Assigned',
+      'Hub_Assigning',
+      'SOC_LHTransported',
+      'OnHold',
+      'Avaria',
+      '(vazio)'
+    ]);
+    return !primaryStatuses.has(normalized);
+  }
+
   function rowMatches(row, filter) {
-    const status = statusOf(row);
+    const status = filter.kind && filter.kind !== 'all' ? statusOf(row) : '';
     if (filter.tracking && value(row, 'tracking') !== filter.tracking) return false;
     if (filter.kind === 'notDelivered' && status === 'Delivered') return false;
     if (filter.kind === 'Hub_Received' && !isReceived(status)) return false;
     if (filter.kind === 'Hub_Assigned' && !isAssigned(status)) return false;
     if (filter.kind === 'Avaria' && !isDamageRow(row)) return false;
-    if (filter.kind && !['all', 'notDelivered', 'Hub_Received', 'Hub_Assigned', 'Avaria'].includes(filter.kind) && status !== filter.kind) return false;
+    if (filter.kind === 'Other' && !isOtherStatus(status)) return false;
+    if (filter.kind && !['all', 'notDelivered', 'Hub_Received', 'Hub_Assigned', 'Avaria', 'Other'].includes(filter.kind) && status !== filter.kind) return false;
     if (filter.city && value(row, 'city') !== filter.city) return false;
     if (filter.bairro && value(row, 'bairro') !== filter.bairro) return false;
     if (filter.driver && value(row, 'driver') !== filter.driver) return false;
@@ -2196,23 +3134,21 @@
   }
 
   function globalFilterMatches(row) {
-    const status = statusOf(row);
-    const city = value(row, 'city');
-    const driver = value(row, 'driver');
+    const status = state.filters.status ? statusOf(row) : '';
+    const city = state.filters.city || state.filters.scope ? value(row, 'city') : '';
     if (state.filters.status === 'notDelivered' && status === 'Delivered') return false;
     if (state.filters.status && state.filters.status !== 'notDelivered' && status !== state.filters.status) return false;
     if (state.filters.city && city !== state.filters.city) return false;
-    if (state.filters.driver && driver !== state.filters.driver) return false;
+    if (state.filters.driver && value(row, 'driver') !== state.filters.driver) return false;
     if (state.filters.scope === 'teixeira' && !isTeixeiraCity(city)) return false;
     if (state.filters.scope === 'interior' && !isInteriorScopeCity(city)) return false;
     return true;
   }
 
   function monitorFilterMatches(row) {
-    const city = value(row, 'city');
-    const driver = value(row, 'driver');
+    const city = state.filters.city || state.filters.scope ? value(row, 'city') : '';
     if (state.filters.city && city !== state.filters.city) return false;
-    if (state.filters.driver && driver !== state.filters.driver) return false;
+    if (state.filters.driver && value(row, 'driver') !== state.filters.driver) return false;
     if (state.filters.scope === 'teixeira' && !isTeixeiraCity(city)) return false;
     if (state.filters.scope === 'interior' && !isInteriorScopeCity(city)) return false;
     return true;
@@ -2232,7 +3168,9 @@
   }
 
   function displayStatusOf(row) {
-    return isDamageRow(row) ? 'Avaria' : statusOf(row);
+    if (isDamageRow(row)) return 'Avaria';
+    if (isAvulsoRow(row)) return 'Avulso';
+    return statusOf(row);
   }
 
   function summarize() {
@@ -2248,7 +3186,9 @@
       assigned: 0,
       socLH: 0,
       hold: 0,
+      other: 0,
       damage: 0,
+      avulsos: avulsoEntries().length,
       byReceived: new Map(),
       byAssigned: new Map(),
       byAssignedCity: new Map(),
@@ -2279,6 +3219,7 @@
       if (status === 'Delivering') stats.delivering += 1;
       if (status === 'SOC_LHTransported') stats.socLH += 1;
       if (status === 'OnHold') stats.hold += 1;
+      if (isOtherStatus(status)) stats.other += 1;
       if (isReceived(status)) {
         stats.received += 1;
         bump(stats.byReceived, cityBairro);
@@ -2348,21 +3289,23 @@
       ['Total', stats.total, 'Todos os pacotes', 'all'],
       ['Delivered', stats.delivered, percent(stats.delivered, stats.total), 'Delivered'],
       ['Received', stats.received, 'Aguardando avanço', 'Hub_Received'],
-      ['Assigned', stats.assigned, 'Atribuídos no hub', 'Hub_Assigned'],
+      ['Hub Atribuído', stats.assigned, 'Rota já atribuída', 'Hub_Assigned'],
       ['Delivering', stats.delivering, 'Em rota', 'Delivering'],
       ['SOC LH', stats.socLH, 'Transportado no line haul', 'SOC_LHTransported'],
       ['OnHold', stats.hold, percent(stats.hold, stats.total), 'OnHold'],
-      ['Avarias', stats.damage, 'BRs com avaria no dia', 'Avaria']
+      ['Outros', stats.other, 'Status fora do padrão', 'Other'],
+      ['Avarias', stats.damage, 'BRs com avaria no dia', 'Avaria'],
+      ['Avulsos', stats.avulsos, 'BRs avulsas cadastradas', { view: 'avulsos' }]
     ];
-    els.kpis.innerHTML = items.map(([label, qty, hint, filter]) => `
+    els.kpis.innerHTML = items.map(([label, qty, hint, action]) => `
       <article class="kpi">
-        <button type="button" data-filter="${html(filter)}">
+        <button type="button" ${typeof action === 'object' ? `data-view-jump="${html(action.view)}"` : `data-filter="${html(action)}"`}>
           <span>${html(label)}</span>
           <strong>${number(qty)}</strong>
           <small>${html(hint)}</small>
         </button>
       </article>
-    `).join('') + `<article class="kpi"><button type="button" data-view-jump="avulsos"><span>Avulsos</span><strong id="avCount">${number(conference.count())}</strong><small>BRs cadastradas</small></button></article>`;
+    `).join('');
   }
 
   function renderGoals(stats) {
@@ -2421,13 +3364,13 @@
       `Faltam para SLA: ${number(needSla)}`,
       `Faltam para DS: ${number(needDs)}`,
       `Received: ${number(stats.received)}`,
-      `Hub Assigned: ${number(stats.assigned)}`,
+      `Hub Atribuído: ${number(stats.assigned)}`,
       `Delivering: ${number(stats.delivering)}`,
       `SOC LH: ${number(stats.socLH)}`,
       `OnHold: ${number(stats.hold)}`,
       `Ritmo sugerido: ${number(perHour)} ${plural(perHour, 'pacote/hora', 'pacotes/hora')} por ${number(hoursLeft)} ${plural(hoursLeft, 'hora operacional restante', 'horas operacionais restantes')}`,
       '',
-      'Prioridade: tratar OnHold, Received e Assigned nas cidades com maior volume.',
+      'Prioridade: tratar OnHold, Received e Hub Atribuído nas cidades com maior volume.',
       ...topPending.map(([city, qty], index) => `${index + 1}. ${city}: ${number(qty)} pendentes`)
     ].join('\n');
   }
@@ -2451,7 +3394,7 @@
     const rows = [
       ['OnHold', stats.hold, 'Pacotes precisam de tratativa operacional', 'critical', 'OnHold'],
       ['Received', stats.received, 'Pacotes aguardando avanço de status', 'high', 'Hub_Received'],
-      ['Assigned', stats.assigned, 'Pacotes atribuídos ou em separação', 'normal', 'Hub_Assigned'],
+      ['Hub Atribuído', stats.assigned, 'Rota já atribuída no hub', 'normal', 'Hub_Assigned'],
       ['Delivering', stats.delivering, 'Pacotes em rota para acompanhar', 'normal', 'Delivering'],
       ['SOC LH', stats.socLH, 'Pacotes transportados no line haul', 'normal', 'SOC_LHTransported']
     ].filter(item => item[1] > 0);
@@ -2484,7 +3427,7 @@
       Delivering: 'Delivering',
       SOC_LHTransported: 'SOC LH',
       Hub_Received: 'Received - tratativa',
-      Hub_Assigned: 'Hub Assigned',
+      Hub_Assigned: 'Hub Atribuído',
       OnHold: 'OnHold',
       Avaria: 'Avarias do dia'
     }[kind] || `Detalhes: ${kind}`;
@@ -2492,7 +3435,7 @@
 
   function renderCityRadar(stats) {
     renderCityBars(els.cityRadar, stats.byDeliveredCity, 'Delivered', 'Nenhuma BR entregue identificada por cidade.');
-    renderCityBars(els.assignedRadar, stats.byAssignedCity, 'Hub_Assigned', 'Nenhuma BR em Hub Assigned.');
+    renderCityBars(els.assignedRadar, stats.byAssignedCity, 'Hub_Assigned', 'Nenhuma BR em Hub Atribuído.');
   }
 
   function renderCityBars(target, sourceMap, kind, emptyText) {
@@ -2516,7 +3459,7 @@
 
     state.mapSummary = regions.map(region => {
       const topCities = Array.from(region.cities.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
-      return `${region.name}: ${number(region.pending)} pendentes | OnHold ${number(region.hold)} | Received ${number(region.received)} | Assigned ${number(region.assigned)} | Top: ${topCities.map(([city, qty]) => `${city} (${number(qty)})`).join(', ')}`;
+      return `${region.name}: ${number(region.pending)} pendentes | OnHold ${number(region.hold)} | Received ${number(region.received)} | Hub Atribuído ${number(region.assigned)} | Top: ${topCities.map(([city, qty]) => `${city} (${number(qty)})`).join(', ')}`;
     }).join('\n');
 
     els.operationMap.innerHTML = regions.length ? regions.map(region => {
@@ -2533,7 +3476,7 @@
             <span><b>${number(region.pending)}</b>Pendentes</span>
             <span><b>${number(region.hold)}</b>OnHold</span>
             <span><b>${number(region.received)}</b>Received</span>
-            <span><b>${number(region.assigned)}</b>Assigned</span>
+            <span><b>${number(region.assigned)}</b>Hub Atribuído</span>
           </div>
           <div class="city-chips">
             ${topCities.map(([city, qty]) => `<button class="city-chip" type="button" data-city="${html(city)}">${html(city)} ${number(qty)}</button>`).join('')}
@@ -2613,7 +3556,7 @@
     }
     if (stats.assigned > 0) {
       items.push({
-        title: `Conferir Assigned (${number(stats.assigned)})`,
+        title: `Conferir Hub Atribuído (${number(stats.assigned)})`,
         detail: 'Validar atribuição, separação e próximos passos no hub.',
         filter: 'Hub_Assigned',
         severity: 'normal'
@@ -2649,28 +3592,21 @@
 
   function buildManagerText(snapshot, previous, actionItems, stats) {
     const rows = visibleRows();
-    const receivedGroups = managerReceivedGroups(rows);
     const assignedGroups = managerAssignedGroups(rows);
+    const deliveringGroups = managerDeliveringGroups(rows);
     const onHoldGroups = managerOnHoldDriverGroups(rows);
-    const damageGroups = managerDamageStatusGroups(rows);
-    const damageTotal = rows.filter(row => isDamageRow(row)).length;
-    const deliveredPct = snapshot.total ? ` (${snapshot.sla.toFixed(2).replace('.', ',')}% do total)` : '';
-
-    const receivedText = receivedGroups.length
-      ? receivedGroups.map((item, index) => `${index + 1}. ${item.city} / ${item.bairro} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')} | Tratativa: ${item.treatment}`).join('\n')
-      : 'Sem BR em Hub Received no momento.';
 
     const assignedText = assignedGroups.length
-      ? assignedGroups.map((item, index) => `${index + 1}. ${item.city} / ${item.bairro} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
-      : 'Sem BR em Hub Assigned no momento.';
+      ? assignedGroups.map((item, index) => `${index + 1}. ${item.label} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
+      : 'Sem BR em Hub Atribuído no momento.';
+
+    const deliveringText = deliveringGroups.length
+      ? deliveringGroups.map((item, index) => `${index + 1}. ${item.label} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
+      : 'Sem BR em Delivering no momento.';
 
     const onHoldText = onHoldGroups.length
       ? onHoldGroups.map((item, index) => `${index + 1}. ${item.driver} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')}`).join('\n')
       : 'Sem BR em OnHold no momento.';
-
-    const damageText = damageGroups.length
-      ? damageGroups.map((item, index) => `${index + 1}. ${item.status} — ${number(item.qty)} ${plural(item.qty, 'BR', 'BRs')} | Tratativa: ${item.treatment}`).join('\n')
-      : 'Sem avarias registradas no momento.';
 
     const managerDate = new Date(snapshot.date);
     const managerDateText = managerDate.toLocaleDateString('pt-BR');
@@ -2680,22 +3616,19 @@
       `📊 EXPECTATIVA DO DIA — ${managerDateText}`,
       `🕒 Atualizado às ${managerTimeText}`,
       '',
-      '🎯 INDICADORES DE META',
-      `✅ Delivered: ${number(snapshot.delivered)}${deliveredPct}`,
-      `🚚 SOC LH: ${number(snapshot.socLH)} ${plural(snapshot.socLH, 'BR', 'BRs')}`,
-      `⚠️ Avarias: ${number(damageTotal)} ${plural(damageTotal, 'BR', 'BRs')}`,
+      '🎯 INDICADORES OPERACIONAIS',
+      `🧭 Hub Atribuído: ${number(snapshot.assigned)} ${plural(snapshot.assigned, 'BR', 'BRs')}`,
+      `🚚 Delivering: ${number(snapshot.delivering)} ${plural(snapshot.delivering, 'BR', 'BRs')}`,
+      `⛔ OnHold: ${number(snapshot.hold)} ${plural(snapshot.hold, 'BR', 'BRs')}`,
       '',
-      '📦 HUB RECEIVED — CIDADE/BAIRRO, QTD E TRATATIVA',
-      receivedText,
-      '',
-      '🧭 HUB ASSIGNED — CIDADE/BAIRRO E QTD',
+      '🧭 HUB ATRIBUÍDO — CIDADE/LOCALIDADE E QTD',
       assignedText,
       '',
-      '⛔ ONHOLD — POR ENTREGADOR',
-      onHoldText,
+      '🚚 DELIVERING — CIDADE/LOCALIDADE E QTD',
+      deliveringText,
       '',
-      '🛠️ AVARIAS — STATUS ATUAL E TRATATIVA',
-      damageText
+      '⛔ ONHOLD — POR ENTREGADOR',
+      onHoldText
     ].join('\n');
   }
 
@@ -2716,17 +3649,63 @@
       .sort((a, b) => b.qty - a.qty || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'));
   }
 
-  function managerAssignedGroups(rows) {
+  function normalizeManagerGroupValue(value) {
+    return removeAccents(clean(value)).toLocaleLowerCase('pt-BR').replace(/\s+/g, ' ').trim();
+  }
+
+  function managerNeighborhoodException(cityKey, bairroKey) {
+    if (cityKey === 'teixeira de freitas') return '';
+    if (cityKey === 'caravelas') {
+      if (bairroKey.includes('rancho alegre')) return 'Rancho Alegre';
+      if (bairroKey.includes('juerana')) return 'Juerana';
+      if (bairroKey.includes('taquari')) return 'Taquari';
+      if (bairroKey.includes('barcelona')) return 'Santo Antônio / Barcelona';
+    }
+    if (cityKey === 'medeiros neto') {
+      if (bairroKey.includes('nova lidice')) return 'Nova Lídice';
+      if (bairroKey.includes('juracitaba')) return 'Juracitaba';
+    }
+    if (cityKey === 'alcobaca') {
+      if (bairroKey.includes('canta galo')) return 'Canta Galo';
+      if (bairroKey.includes('sao jose')) return 'São José';
+    }
+    if (cityKey === 'nova vicosa') {
+      if (bairroKey.includes('argolo')) return 'Argolo';
+      if (bairroKey.includes('helvecia')) return 'Helvécia';
+    }
+    if (cityKey === 'mucuri' && bairroKey.includes('itabata')) return 'Itabatã';
+    if (cityKey === 'prado' && bairroKey.includes('guarani')) return 'Guarani';
+    return '';
+  }
+
+  function managerCityNeighborhoodGroups(rows, matches) {
     const groups = new Map();
-    rows.filter(row => isAssigned(statusOf(row))).forEach(row => {
-      const city = value(row, 'city');
-      const bairro = value(row, 'bairro');
-      const key = groupKey([city, bairro]);
-      if (!groups.has(key)) groups.set(key, { city, bairro, qty: 0 });
+    rows.filter(matches).forEach(row => {
+      const city = clean(value(row, 'city')) || 'Sem cidade';
+      const bairro = clean(value(row, 'bairro')) || 'Sem bairro';
+      const cityKey = normalizeManagerGroupValue(city);
+      const bairroKey = normalizeManagerGroupValue(bairro);
+      const exception = managerNeighborhoodException(cityKey, bairroKey);
+      const keepNeighborhood = cityKey === 'teixeira de freitas' || Boolean(exception);
+      const label = keepNeighborhood
+        ? `${city} / ${exception || bairro}`
+        : city;
+      const key = keepNeighborhood
+        ? `${cityKey}|detail|${cityKey === 'teixeira de freitas' ? bairroKey : normalizeManagerGroupValue(exception)}`
+        : `${cityKey}|city`;
+      if (!groups.has(key)) groups.set(key, { label, qty: 0, cityKey });
       groups.get(key).qty += 1;
     });
     return Array.from(groups.values())
-      .sort((a, b) => b.qty - a.qty || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'));
+      .sort((a, b) => b.qty - a.qty || a.cityKey.localeCompare(b.cityKey, 'pt-BR') || a.label.localeCompare(b.label, 'pt-BR'));
+  }
+
+  function managerAssignedGroups(rows) {
+    return managerCityNeighborhoodGroups(rows, row => isAssigned(statusOf(row)));
+  }
+
+  function managerDeliveringGroups(rows) {
+    return managerCityNeighborhoodGroups(rows, row => statusOf(row) === 'Delivering');
   }
 
   function managerOnHoldDriverGroups(rows) {
@@ -2765,7 +3744,7 @@
       ['Delivered', snapshot.delivered, deltaValue(snapshot, previous, 'delivered')],
       ['Pendentes', snapshot.pending, deltaValue(snapshot, previous, 'pending')],
       ['Received', snapshot.received, deltaValue(snapshot, previous, 'received')],
-      ['Assigned', snapshot.assigned, deltaValue(snapshot, previous, 'assigned')],
+      ['Hub Atribuído', snapshot.assigned, deltaValue(snapshot, previous, 'assigned')],
       ['SOC LH', snapshot.socLH, deltaValue(snapshot, previous, 'socLH')],
       ['OnHold', snapshot.hold, deltaValue(snapshot, previous, 'hold')],
       ['SLA', snapshot.sla, previous ? snapshot.sla - previous.sla : null, 'p.p.']
@@ -2791,7 +3770,7 @@
   function criticalMetrics() {
     return [
       { key: 'received', label: 'Received' },
-      { key: 'assigned', label: 'Assigned' },
+      { key: 'assigned', label: 'Hub Atribuído' },
       { key: 'socLH', label: 'SOC LH' },
       { key: 'hold', label: 'OnHold' }
     ];
@@ -2904,7 +3883,7 @@
         <span class="history-stat"><b>${number(item.delivered)}</b><small>Delivered</small></span>
         <span class="history-stat"><b>${number(item.pending)}</b><small>Pendentes</small></span>
         <span class="history-stat"><b>${number(item.received)}</b><small>Received</small></span>
-        <span class="history-stat"><b>${number(item.assigned)}</b><small>Assigned</small></span>
+        <span class="history-stat"><b>${number(item.assigned)}</b><small>Hub Atribuído</small></span>
         <span class="history-stat"><b>${number(item.socLH)}</b><small>SOC LH</small></span>
         <span class="history-stat"><b>${number(item.hold)}</b><small>OnHold</small></span>
       </div>
@@ -2928,14 +3907,17 @@
   }
 
   function renderReceivedMonitor() {
+    applyAvulsoRegistryToRows();
     applyTreatmentRegistryToRows();
     const rows = receivedMonitorRows();
     const cityOptions = Array.from(new Set(rows.map(row => value(row, 'city'))))
       .sort((a, b) => a.localeCompare(b, 'pt-BR'));
-    const selectedCityList = pruneSelectedCities(state.receivedMonitor, cityOptions);
-    renderCityMultiSelect(els.receivedCityFilter, 'received', cityOptions, selectedCityList);
+    if (state.receivedMonitor.city && !cityOptions.includes(state.receivedMonitor.city)) {
+      state.receivedMonitor.city = '';
+    }
+    fillSelect(els.receivedCityFilter, [['', 'Todas']], cityOptions.map(item => [item, item]), state.receivedMonitor.city);
 
-    const cityRows = rows.filter(row => citySelectionMatches(row, state.receivedMonitor));
+    const cityRows = rows.filter(row => !state.receivedMonitor.city || value(row, 'city') === state.receivedMonitor.city);
     const bairroOptions = Array.from(new Set(cityRows.map(row => value(row, 'bairro'))))
       .sort((a, b) => a.localeCompare(b, 'pt-BR'));
     if (state.receivedMonitor.bairro && !bairroOptions.includes(state.receivedMonitor.bairro)) {
@@ -2949,9 +3931,10 @@
     const grouped = new Map();
     filtered.forEach(row => {
       const key = groupKey([value(row, 'city'), value(row, 'bairro')]);
-      if (!grouped.has(key)) grouped.set(key, { qty: 0, treatments: new Map() });
+      if (!grouped.has(key)) grouped.set(key, { qty: 0, avulsoQty: 0, treatments: new Map() });
       const data = grouped.get(key);
       data.qty += 1;
+      if (isAvulsoRow(row)) data.avulsoQty += 1;
       const treatment = clean(treatmentOrActionOf(row, ''));
       if (treatment) data.treatments.set(treatment, (data.treatments.get(treatment) || 0) + 1);
     });
@@ -2960,7 +3943,7 @@
     els.receivedTable.innerHTML = Array.from(grouped.entries())
       .map(([key, data]) => {
         const [city, bairro] = key.split('|');
-        return { city, bairro, qty: data.qty, treatment: formatGroupTreatments(data.treatments) };
+        return { city, bairro, qty: data.qty, treatment: formatGroupTreatments(data.treatments, data.avulsoQty) };
       })
       .sort((a, b) => (a.qty - b.qty) * direction || a.city.localeCompare(b.city, 'pt-BR') || a.bairro.localeCompare(b.bairro, 'pt-BR'))
       .map(item => `<tr class="clickable">
@@ -2975,8 +3958,9 @@
     renderReceivedSearch(filtered);
   }
 
-  function formatGroupTreatments(treatments) {
+  function formatGroupTreatments(treatments, avulsoQty = 0) {
     const items = Array.from(treatments.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'));
+    if (avulsoQty > 0) items.unshift(['AVULSO', avulsoQty]);
     if (!items.length) return 'Sem tratativa';
     const visible = items.slice(0, 2).map(([text, qty]) => qty > 1 ? `${text} (${number(qty)})` : text);
     const extra = items.length > 2 ? ` +${number(items.length - 2)}` : '';
@@ -3047,7 +4031,7 @@
         <td>${number(item.qty)}</td>
         <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'Hub_Assigned', city: item.city, bairro: item.bairro }))}'>Abrir</button></td>
       </tr>`)
-      .join('') || '<tr><td colspan="4">Nenhum Assigned encontrado.</td></tr>';
+      .join('') || '<tr><td colspan="4">Nenhum Hub Atribuído encontrado.</td></tr>';
 
     renderAssignedSearch(filtered);
   }
@@ -3067,7 +4051,7 @@
         </span>
         <b class="severity normal">Abrir</b>
       </button>
-    `).join('') || '<p class="muted">Nenhuma BR em Assigned encontrada.</p>';
+    `).join('') || '<p class="muted">Nenhuma BR em Hub Atribuído encontrada.</p>';
   }
 
   function socLhMonitorRows() {
@@ -3079,10 +4063,12 @@
     const rows = socLhMonitorRows();
     const cityOptions = Array.from(new Set(rows.map(row => value(row, 'city'))))
       .sort((a, b) => a.localeCompare(b, 'pt-BR'));
-    const selectedCityList = pruneSelectedCities(state.socLhMonitor, cityOptions);
-    renderCityMultiSelect(els.socLhCityFilter, 'soc-lh', cityOptions, selectedCityList);
+    if (state.socLhMonitor.city && !cityOptions.includes(state.socLhMonitor.city)) {
+      state.socLhMonitor.city = '';
+    }
+    fillSelect(els.socLhCityFilter, [['', 'Todas']], cityOptions.map(item => [item, item]), state.socLhMonitor.city);
 
-    const cityRows = rows.filter(row => citySelectionMatches(row, state.socLhMonitor));
+    const cityRows = rows.filter(row => !state.socLhMonitor.city || value(row, 'city') === state.socLhMonitor.city);
     const bairroOptions = Array.from(new Set(cityRows.map(row => value(row, 'bairro'))))
       .sort((a, b) => a.localeCompare(b, 'pt-BR'));
     if (state.socLhMonitor.bairro && !bairroOptions.includes(state.socLhMonitor.bairro)) {
@@ -3234,414 +4220,38 @@
     }).join('') || '<p class="muted">Nenhuma BR em OnHold encontrada.</p>';
   }
 
-  function lhStatusMatches(status, mode = 'all') {
-    if (mode === 'received') return isReceived(status);
-    if (mode === 'soc-lh') return isSocLH(status);
-    return isSocLH(status) || isReceived(status);
-  }
-
-  function lhStatusLabel(mode = 'all') {
-    if (mode === 'received') return 'Hub Received';
-    if (mode === 'soc-lh') return 'SOC LH';
-    return 'Todos';
-  }
-
-  function statusCityGroups(options = {}) {
-    const statusMode = options.status || 'all';
-    const selectedSet = new Set(options.cities || []);
-    const selectedBairroSet = new Set(options.bairros || []);
-    const groups = new Map();
-    const ensure = city => {
-      const key = city || 'Sem cidade';
-      if (!groups.has(key)) groups.set(key, { city: key, socLH: 0, received: 0, total: 0 });
-      return groups.get(key);
-    };
-
-    state.rows.forEach(row => {
-      const status = statusOf(row);
-      if (!lhStatusMatches(status, statusMode)) return;
-      const city = value(row, 'city');
-      if (selectedSet.size && !selectedSet.has(city)) return;
-      if (selectedBairroSet.size && !selectedBairroSet.has(value(row, 'bairro'))) return;
-      const group = ensure(city);
-      if (isSocLH(status)) group.socLH += 1;
-      if (isReceived(status)) group.received += 1;
-      group.total += 1;
-    });
-
-    return Array.from(groups.values())
-      .sort((a, b) => b.total - a.total || b.socLH - a.socLH || a.city.localeCompare(b.city, 'pt-BR'));
-  }
-
-  function lhLocationGroups(options = {}) {
-    const statusMode = options.status || 'all';
-    const selectedSet = new Set(options.cities || []);
-    const selectedBairroSet = new Set(options.bairros || []);
-    const groupBy = options.groupBy === 'bairro' ? 'bairro' : 'city';
-    const groups = new Map();
-    const ensure = row => {
-      const city = value(row, 'city') || 'Sem cidade';
-      const bairro = value(row, 'bairro') || 'Sem bairro';
-      const key = groupBy === 'bairro' ? `${city}|${bairro}` : city;
-      if (!groups.has(key)) {
-        groups.set(key, {
-          city,
-          bairro: groupBy === 'bairro' ? bairro : '',
-          label: groupBy === 'bairro' ? bairro : city,
-          socLH: 0,
-          received: 0,
-          total: 0
-        });
-      }
-      return groups.get(key);
-    };
-
-    state.rows.forEach(row => {
-      const status = statusOf(row);
-      if (!lhStatusMatches(status, statusMode)) return;
-      const city = value(row, 'city');
-      if (selectedSet.size && !selectedSet.has(city)) return;
-      if (selectedBairroSet.size && !selectedBairroSet.has(value(row, 'bairro'))) return;
-      const group = ensure(row);
-      if (isSocLH(status)) group.socLH += 1;
-      if (isReceived(status)) group.received += 1;
-      group.total += 1;
-    });
-
-    return Array.from(groups.values())
-      .sort((a, b) => b.total - a.total || b.socLH - a.socLH || a.label.localeCompare(b.label, 'pt-BR'));
-  }
-
-  function percentOf(value, total) {
-    return total ? Math.round((Number(value || 0) / total) * 100) : 0;
-  }
-
-  function renderStatusRank(groups, key, kind) {
-    const rows = groups
-      .filter(item => item[key] > 0)
-      .sort((a, b) => b[key] - a[key] || a.city.localeCompare(b.city, 'pt-BR'))
-      .slice(0, 12);
-
-    return rows.map((item, index) => `
-      <button class="status-rank-row" type="button" data-open='${html(JSON.stringify({ kind, city: item.city }))}'>
-        <span class="rank-index">${index + 1}</span>
-        <span>
-          <strong>${html(item.city)}</strong>
-          <small>${number(item.total)} no painel de status</small>
-        </span>
-        <b>${number(item[key])}</b>
-      </button>
-    `).join('') || '<p class="muted">Nenhuma cidade encontrada para este status.</p>';
-  }
-
-  function renderStatusDashboard() {
-    if (!els.statusCityTable) return;
-    const groups = statusCityGroups();
-    const totals = groups.reduce((acc, item) => {
-      acc.socLH += item.socLH;
-      acc.received += item.received;
-      acc.total += item.total;
-      if (item.socLH) acc.socCities += 1;
-      if (item.received) acc.receivedCities += 1;
-      return acc;
-    }, { socLH: 0, received: 0, total: 0, socCities: 0, receivedCities: 0 });
-
-    if (els.statusBadge) {
-      els.statusBadge.textContent = number(totals.total);
-      els.statusBadge.classList.toggle('hidden', totals.total <= 0);
-    }
-
-    els.statusOverview.innerHTML = [
-      ['SOC LH', totals.socLH, `${number(totals.socCities)} cidades`, 'soc'],
-      ['Hub Received', totals.received, `${number(totals.receivedCities)} cidades`, 'received'],
-      ['Total geral', totals.total, 'SOC LH + Hub Received', 'total'],
-      ['Maior fila', groups[0]?.city || '-', groups[0] ? `${number(groups[0].total)} pedidos` : 'Sem dados', 'city']
-    ].map(([label, value, detail, tone]) => `
-      <article class="status-summary-card ${tone}">
-        <span>${html(label)}</span>
-        <strong>${typeof value === 'number' ? number(value) : html(value)}</strong>
-        <small>${html(detail)}</small>
-      </article>
-    `).join('');
-
-    els.statusCityTable.innerHTML = groups.map(item => {
-      const socPct = percentOf(item.socLH, item.total);
-      const receivedPct = percentOf(item.received, item.total);
-      return `
-        <tr class="clickable">
-          <td class="status-city-name">${html(item.city)}</td>
-          <td>
-            <button class="status-count-btn soc" type="button" title="Abrir SOC LH em ${html(item.city)}" data-open='${html(JSON.stringify({ kind: 'SOC_LHTransported', city: item.city }))}'>
-              ${number(item.socLH)}
-            </button>
-          </td>
-          <td>
-            <button class="status-count-btn received" type="button" title="Abrir Hub Received em ${html(item.city)}" data-open='${html(JSON.stringify({ kind: 'Hub_Received', city: item.city }))}'>
-              ${number(item.received)}
-            </button>
-          </td>
-          <td><strong>${number(item.total)}</strong></td>
-          <td>
-            <div class="status-split" title="SOC LH ${socPct}% / Hub Received ${receivedPct}%">
-              <span class="soc" style="width:${socPct}%"></span>
-              <span class="received" style="width:${receivedPct}%"></span>
-            </div>
-            <small class="status-share-label">${socPct}% SOC | ${receivedPct}% Received</small>
-          </td>
-          <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'all', city: item.city }))}'>Abrir</button></td>
-        </tr>
-      `;
-    }).join('') || '<tr><td colspan="6">Nenhum pedido em SOC LH ou Hub Received.</td></tr>';
-
-    els.statusCityFooter.innerHTML = `
-      <tr>
-        <th>Total geral</th>
-        <th>${number(totals.socLH)}</th>
-        <th>${number(totals.received)}</th>
-        <th>${number(totals.total)}</th>
-        <th colspan="2">${number(groups.length)} cidades</th>
-      </tr>
-    `;
-
-    els.statusSocCities.innerHTML = renderStatusRank(groups, 'socLH', 'SOC_LHTransported');
-    els.statusReceivedCities.innerHTML = renderStatusRank(groups, 'received', 'Hub_Received');
-  }
-
-  function lhTotalsFromGroups(groups) {
-    return groups.reduce((acc, item) => {
-      acc.socLH += item.socLH;
-      acc.received += item.received;
-      acc.total += item.total;
-      if (item.socLH) acc.socCities += 1;
-      if (item.received) acc.receivedCities += 1;
-      return acc;
-    }, { socLH: 0, received: 0, total: 0, socCities: 0, receivedCities: 0 });
-  }
-
-  function lhCityOptionsForStatus(statusMode) {
-    return Array.from(new Set(state.rows
-      .filter(row => lhStatusMatches(statusOf(row), statusMode))
-      .map(row => value(row, 'city') || 'Sem cidade')))
-      .sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }
-
-  function isTeixeiraCity(city) {
-    return normalizeTextKey(city).includes('TEIXEIRA DE FREITAS');
-  }
-
-  function shouldShowLhBairroFilter(selectedCityList) {
-    return selectedCityList.length === 1 && isTeixeiraCity(selectedCityList[0]);
-  }
-
-  function lhBairroOptionsFor(statusMode, selectedCityList) {
-    const selectedSet = new Set(selectedCityList || []);
-    return Array.from(new Set(state.rows
-      .filter(row => lhStatusMatches(statusOf(row), statusMode))
-      .filter(row => !selectedSet.size || selectedSet.has(value(row, 'city')))
-      .map(row => value(row, 'bairro') || 'Sem bairro')))
-      .sort((a, b) => {
-        if (a === 'Sem bairro') return 1;
-        if (b === 'Sem bairro') return -1;
-        return a.localeCompare(b, 'pt-BR');
-      });
-  }
-
-  function renderLhSummary(totals, groups, statusMode = 'all') {
-    if (!els.lhSummary) return;
-    const topCity = groups[0];
-    const statusNote = statusMode === 'received'
-      ? 'Somente Hub Received'
-      : statusMode === 'soc-lh'
-        ? 'Somente SOC LH'
-        : 'Hub Received + SOC LH';
-    const totalLabel = statusMode === 'all' ? 'Total LH' : `Total ${lhStatusLabel(statusMode)}`;
-    const cards = [
-      [totalLabel, totals.total, statusNote],
-      ['Hub Received', totals.received, `${number(totals.receivedCities)} cidades com fila`],
-      ['SOC LH', totals.socLH, `${number(totals.socCities)} cidades em line haul`],
-      ['Maior cidade', topCity?.city || '-', topCity ? `${number(topCity.total)} pedidos ${lhStatusLabel(statusMode)}` : 'Sem dados']
-    ];
-    els.lhSummary.innerHTML = totals.total ? cards.map(([label, qty, note], index) => `
-      <article class="route-card route-card-${index + 1}">
-        <span>${html(label)}</span>
-        <strong>${typeof qty === 'number' ? number(qty) : html(qty)}</strong>
-        <small>${html(note)}</small>
-      </article>
-    `).join('') : `
-      <article class="route-card">
-        <span>Tabela LH</span>
-        <strong>0</strong>
-        <small>Importe a LH do dia para montar a visão.</small>
-      </article>
-    `;
-  }
-
-  function renderLhCityCards(groups, statusMode = 'all') {
-    if (!els.lhCityCards) return;
-    els.lhCityCards.innerHTML = groups.map(item => {
-      const displayName = item.label || item.city;
-      const context = item.bairro ? item.city : '';
-      const baseFilter = item.bairro ? { city: item.city, bairro: item.bairro } : { city: item.city };
-      const singleKind = statusMode === 'received'
-        ? 'Hub_Received'
-        : statusMode === 'soc-lh'
-          ? 'SOC_LHTransported'
-          : '';
-      if (singleKind) {
-        const qty = statusMode === 'received' ? item.received : item.socLH;
-        return `
-          <article class="lh-city-card compact" data-open='${html(JSON.stringify(Object.assign({ kind: singleKind }, baseFilter)))}'>
-            <div class="lh-city-head">
-              <span>${html(displayName)}</span>
-              ${context ? `<small>${html(context)}</small>` : ''}
-              <strong>${number(qty)}</strong>
-            </div>
-            <div class="lh-card-single-label">${html(lhStatusLabel(statusMode))}</div>
-          </article>
-        `;
-      }
-
-      const metrics = [];
-      metrics.push(`
-        <button type="button" data-open='${html(JSON.stringify(Object.assign({ kind: 'Hub_Received' }, baseFilter)))}'>
-          <small>Hub Received</small>
-          <b>${number(item.received)}</b>
-        </button>
-      `);
-      metrics.push(`
-        <button type="button" data-open='${html(JSON.stringify(Object.assign({ kind: 'SOC_LHTransported' }, baseFilter)))}'>
-          <small>SOC LH</small>
-          <b>${number(item.socLH)}</b>
-        </button>
-      `);
-      return `
-        <article class="lh-city-card">
-          <div class="lh-city-head">
-            <span>${html(displayName)}</span>
-            ${context ? `<small>${html(context)}</small>` : ''}
-            <strong>${number(item.total)}</strong>
-          </div>
-          <div class="lh-card-stats">
-            ${metrics.join('')}
-          </div>
-        </article>
-      `;
-    }).join('') || '<p class="muted">Nenhum pedido em Hub Received ou SOC LH.</p>';
-  }
-
-  function renderLhCityTable(groups, totals, statusMode = 'all') {
-    if (!els.lhCityTable) return;
-    const openKind = statusMode === 'received'
-      ? 'Hub_Received'
-      : statusMode === 'soc-lh'
-        ? 'SOC_LHTransported'
-        : 'all';
-    els.lhCityTable.innerHTML = groups.map(item => {
-      const receivedEmpty = item.received <= 0 ? ' empty' : '';
-      const socEmpty = item.socLH <= 0 ? ' empty' : '';
-      return `
-        <tr class="clickable lh-table-row">
-          <td class="lh-city-cell">
-            <strong>${html(item.city)}</strong>
-            <small>${number(item.total)} pedidos LH</small>
-          </td>
-          <td class="lh-number-cell lh-received-col">
-            <button class="lh-count-pill received${receivedEmpty}" type="button" data-open='${html(JSON.stringify({ kind: 'Hub_Received', city: item.city }))}'>
-              ${number(item.received)}
-            </button>
-          </td>
-          <td class="lh-number-cell lh-soc-col">
-            <button class="lh-count-pill soc${socEmpty}" type="button" data-open='${html(JSON.stringify({ kind: 'SOC_LHTransported', city: item.city }))}'>
-              ${number(item.socLH)}
-            </button>
-          </td>
-          <td class="lh-total-cell"><span class="lh-total-pill">${number(item.total)}</span></td>
-          <td class="lh-action-cell"><button class="mini-button lh-open-button" data-open='${html(JSON.stringify({ kind: openKind, city: item.city }))}'>Abrir</button></td>
-        </tr>
-      `;
-    }).join('') || `<tr><td colspan="${statusMode === 'all' ? 5 : 4}">Nenhum pedido em Hub Received ou SOC LH.</td></tr>`;
-
-    if (els.lhCityFooter) {
-      els.lhCityFooter.innerHTML = `
-        <tr>
-          <th class="lh-footer-label">Total geral</th>
-          <th class="lh-received-col"><span class="lh-footer-pill received">${number(totals.received)}</span></th>
-          <th class="lh-soc-col"><span class="lh-footer-pill soc">${number(totals.socLH)}</span></th>
-          <th><span class="lh-footer-pill total">${number(totals.total)}</span></th>
-          <th><span class="lh-footer-cities">${number(groups.length)} cidades</span></th>
-        </tr>
-      `;
-    }
-  }
-
-  function renderLhTable() {
-    if (!els.lhSummary && !els.lhCityCards && !els.lhCityTable) return;
-    if (!state.lhTable) state.lhTable = { cities: [], bairros: [], status: 'all' };
-    if (!Array.isArray(state.lhTable.bairros)) state.lhTable.bairros = [];
-    const statusMode = ['all', 'received', 'soc-lh'].includes(state.lhTable?.status) ? state.lhTable.status : 'all';
-    state.lhTable.status = statusMode;
-    if (els.lhTableView) els.lhTableView.dataset.lhMode = statusMode;
-    const cityOptions = lhCityOptionsForStatus(statusMode);
-    const selectedCityList = pruneSelectedCities(state.lhTable, cityOptions);
-    renderCityMultiSelect(els.lhCityFilter, 'lh-table', cityOptions, selectedCityList);
-    if (els.lhStatusFilter) els.lhStatusFilter.value = statusMode;
-    const showBairroFilter = shouldShowLhBairroFilter(selectedCityList);
-    els.lhBairroFilterField?.classList.toggle('hidden', !showBairroFilter);
-    if (els.lhCardsTitle) els.lhCardsTitle.textContent = showBairroFilter ? 'Tabela LH por bairro' : 'Tabela LH por cidade';
-    let selectedBairroList = [];
-    if (showBairroFilter) {
-      const bairroOptions = lhBairroOptionsFor(statusMode, selectedCityList);
-      selectedBairroList = pruneSelectedBairros(state.lhTable, bairroOptions);
-      renderLhBairroMultiSelect(els.lhBairroFilter, bairroOptions, selectedBairroList);
-    } else {
-      state.lhTable.bairros = [];
-      state.lhTable.bairro = '';
-      if (els.lhBairroFilter) els.lhBairroFilter.innerHTML = '';
-    }
-    const groups = statusCityGroups({ status: statusMode, cities: selectedCityList, bairros: selectedBairroList });
-    const cardGroups = lhLocationGroups({
-      status: statusMode,
-      cities: selectedCityList,
-      bairros: selectedBairroList,
-      groupBy: showBairroFilter ? 'bairro' : 'city'
-    });
-    const totals = lhTotalsFromGroups(groups);
-    renderLhSummary(totals, groups, statusMode);
-    renderLhCityCards(cardGroups, statusMode);
-    renderLhCityTable(groups, totals, statusMode);
-  }
-
   function renderTables(stats) {
     const active = activeViewId();
     if (active === 'received') renderReceivedMonitor();
     else if (active === 'assigned') renderAssignedMonitor();
     else if (active === 'soc-lh') renderSocLhMonitor();
     else if (active === 'on-hold') renderOnHoldMonitor();
-
-    els.cityTable.innerHTML = Array.from(stats.byCityStatus.entries()).sort((a, b) => b[1] - a[1]).slice(0, 500).map(([key, qty]) => {
-      const [status, city, bairro] = key.split('|');
-      return `<tr class="clickable">
-        <td>${statusPill(status)}</td>
-        <td>${html(city)}</td>
-        <td>${html(bairro)}</td>
-        <td>${number(qty)}</td>
-        <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: status, city, bairro }))}'>Abrir</button></td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="5">Nenhum pacote.</td></tr>';
-
-    els.driverTable.innerHTML = Array.from(stats.byDriver.entries()).sort((a, b) => b[1].total - a[1].total).slice(0, 500).map(([driver, data]) => `
-      <tr class="clickable">
-        <td>${html(driver)}</td>
-        <td>${number(data.Delivered)}</td>
-        <td>${number(data.Delivering)}</td>
-        <td>${number(data.SOC_LH)}</td>
-        <td>${number(data.Received)}</td>
-        <td>${number(data.Assigned)}</td>
-        <td>${number(data.OnHold)}</td>
-        <td>${number(data.total)}</td>
-        <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'all', driver }))}'>Abrir</button></td>
-      </tr>
-    `).join('') || '<tr><td colspan="9">Nenhum driver.</td></tr>';
+    else if (active === 'cities') {
+      els.cityTable.innerHTML = Array.from(stats.byCityStatus.entries()).sort((a, b) => b[1] - a[1]).slice(0, 500).map(([key, qty]) => {
+        const [status, city, bairro] = key.split('|');
+        return `<tr class="clickable">
+          <td>${statusPill(status)}</td>
+          <td>${html(city)}</td>
+          <td>${html(bairro)}</td>
+          <td>${number(qty)}</td>
+          <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: status, city, bairro }))}'>Abrir</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5">Nenhum pacote.</td></tr>';
+    } else if (active === 'drivers') {
+      els.driverTable.innerHTML = Array.from(stats.byDriver.entries()).sort((a, b) => b[1].total - a[1].total).slice(0, 500).map(([driver, data]) => `
+        <tr class="clickable">
+          <td>${html(driver)}</td>
+          <td>${number(data.Delivered)}</td>
+          <td>${number(data.Delivering)}</td>
+          <td>${number(data.SOC_LH)}</td>
+          <td>${number(data.Received)}</td>
+          <td>${number(data.Assigned)}</td>
+          <td>${number(data.OnHold)}</td>
+          <td>${number(data.total)}</td>
+          <td><button class="mini-button" data-open='${html(JSON.stringify({ kind: 'all', driver }))}'>Abrir</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="9">Nenhum driver.</td></tr>';
+    }
   }
 
   function cepLookup(cep) {
@@ -3809,10 +4419,180 @@
         <td>${html(value(row, 'city'))}</td>
         <td>${html(value(row, 'bairro'))}</td>
         <td>${statusPill(displayStatusOf(row))}</td>
-        <td class="cf-note">${conference.treatmentHtml(brOf(row), latestTreatmentOf(row))}</td>
+        <td>${html(latestTreatmentOf(row, ''))}</td>
         <td><button class="mini-button danger" data-remove-damage="${html(row.__txfRowId)}">Remover</button></td>
       </tr>
     `).join('') || '<tr><td colspan="7">Nenhuma avaria cadastrada.</td></tr>';
+  }
+
+  function setAvulsoMessage(message, type = '') {
+    if (!els.avulsoMessage) return;
+    els.avulsoMessage.textContent = message;
+    els.avulsoMessage.className = type ? `muted ${type}` : 'muted';
+  }
+
+  function updateAvulsoPreview() {
+    const tracking = clean(els.avulsoTracking.value);
+    if (!tracking) {
+      els.avulsoCepPreview.textContent = 'Digite a BR';
+      els.avulsoCityPreview.textContent = 'Digite a BR';
+      els.avulsoBairroPreview.textContent = 'Digite a BR';
+      return;
+    }
+    const lookup = damageLookupFromTracking(tracking);
+    if (!lookup) {
+      els.avulsoCepPreview.textContent = 'BR não encontrada';
+      els.avulsoCityPreview.textContent = 'Importe a planilha';
+      els.avulsoBairroPreview.textContent = 'ou confira a BR';
+      return;
+    }
+    els.avulsoCepPreview.textContent = lookup.cep || 'Sem CEP';
+    els.avulsoCityPreview.textContent = lookup.city || 'Sem cidade';
+    els.avulsoBairroPreview.textContent = lookup.bairro || 'Sem bairro';
+  }
+
+  function parseAvulsoTrackings() {
+    const single = clean(els.avulsoTracking.value);
+    const bulk = clean(els.avulsoBulkTrackings.value);
+    return Array.from(new Set([single, ...bulk.split(/[\s,;]+/)]
+      .map(item => clean(item).toUpperCase())
+      .filter(item => item && item !== 'SEM TRACKING')));
+  }
+
+  function markAvulsoTracking(tracking) {
+    const lookup = damageLookupFromTracking(tracking);
+    if (!lookup) return { tracking, ok: false };
+    const key = trackingKey(tracking);
+    const existing = state.avulsoRegistry[key];
+    if (existing && !existing.deleted) return { tracking, ok: true, duplicate: true };
+
+    const now = new Date(Math.max(Date.now(), registryDateMs(existing?.updatedAt) + 1)).toISOString();
+    state.avulsoRegistry[key] = {
+      tracking: value(lookup.row, 'tracking') || tracking,
+      cep: lookup.cep || '',
+      city: lookup.city || '',
+      bairro: lookup.bairro || '',
+      createdAt: now,
+      updatedAt: now,
+      deleted: false
+    };
+    state.rows.forEach(row => {
+      if (trackingKey(value(row, 'tracking')) !== key) return;
+      row.__txfAvulso = '1';
+      row.__txfAvulsoCreatedAt = now;
+    });
+    return { tracking, ok: true, duplicate: false };
+  }
+
+  function addAvulsoEntries(event) {
+    event.preventDefault();
+    const trackings = parseAvulsoTrackings();
+    if (!trackings.length) {
+      setAvulsoMessage('Informe ao menos uma BR.', 'warn');
+      els.avulsoTracking.focus();
+      return;
+    }
+
+    const results = trackings.map(markAvulsoTracking);
+    const added = results.filter(item => item.ok && !item.duplicate);
+    const duplicates = results.filter(item => item.duplicate);
+    const missing = results.filter(item => !item.ok);
+    if (added.length) {
+      persistAvulsoRegistry();
+      els.avulsoForm.reset();
+      updateAvulsoPreview();
+      renderAll();
+      scheduleCloudSave(350);
+    } else {
+      renderAvulsoView();
+    }
+
+    const parts = [];
+    if (added.length) parts.push(`${number(added.length)} ${plural(added.length, 'BR adicionada', 'BRs adicionadas')}`);
+    if (duplicates.length) parts.push(`${number(duplicates.length)} ${plural(duplicates.length, 'já cadastrada', 'já cadastradas')}`);
+    if (missing.length) parts.push(`${number(missing.length)} ${plural(missing.length, 'não encontrada', 'não encontradas')} na expectativa: ${missing.map(item => item.tracking).join(', ')}`);
+    setAvulsoMessage(`${parts.join('; ')}.`, missing.length && !added.length ? 'warn' : '');
+  }
+
+  function removeAvulsoEntries(trackings, fromForm = false) {
+    const requested = new Set(trackings.map(trackingKey).filter(Boolean));
+    if (!requested.size) {
+      setAvulsoMessage('Informe ao menos uma BR para remover dos avulsos.', 'warn');
+      els.avulsoTracking.focus();
+      return;
+    }
+    const selected = new Set([...requested].filter(key =>
+      Object.hasOwn(state.avulsoRegistry, key) && !state.avulsoRegistry[key].deleted));
+    if (!selected.size) {
+      setAvulsoMessage('Nenhuma das BRs informadas está cadastrada como avulsa.', 'warn');
+      return;
+    }
+    const alvo = selected.size === 1 ? `da BR ${[...selected][0]}` : `de ${number(selected.size)} BRs`;
+    if (!window.confirm(`Remover a marca de avulso ${alvo}? Os pacotes permanecem na expectativa.`)) return;
+    unmarkAvulsos(selected);
+    if (fromForm) {
+      els.avulsoForm.reset();
+      updateAvulsoPreview();
+    }
+    const ignored = requested.size - selected.size;
+    setAvulsoMessage(`Marca de avulso removida ${alvo}.${ignored ? ` Sem cadastro ativo: ${number(ignored)}.` : ''}`);
+  }
+
+  function removeAllAvulsos() {
+    const active = new Set(Object.keys(state.avulsoRegistry).filter(key => !state.avulsoRegistry[key].deleted));
+    if (!active.size) return;
+    const count = `${number(active.size)} ${plural(active.size, 'BR', 'BRs')}`;
+    if (!window.confirm(`Remover a marca de avulso de todos os cadastros (${count}), inclusive os que não aparecem na lista atual? A expectativa, os status, as avarias e as tratativas serão mantidos.`)) return;
+    unmarkAvulsos(active);
+    setAvulsoMessage(`Marca de avulso removida de ${count}. A expectativa foi mantida.`);
+  }
+
+  function unmarkAvulsos(selected) {
+    const now = Date.now();
+    for (const key of selected) {
+      const item = state.avulsoRegistry[key];
+      state.avulsoRegistry[key] = { ...item, deleted: true,
+        updatedAt: new Date(Math.max(now, registryDateMs(item.updatedAt) + 1)).toISOString() };
+    }
+    state.rows.forEach(row => {
+      if (!selected.has(trackingKey(value(row, 'tracking')))) return;
+      delete row.__txfAvulso;
+      delete row.__txfAvulsoCreatedAt;
+    });
+    persistAvulsoRegistry();
+    renderAll();
+    scheduleCloudSave(350);
+  }
+
+  function renderAvulsoView() {
+    const entries = avulsoEntries();
+    els.removeAllAvulsosBtn.disabled = !Object.values(state.avulsoRegistry).some(item => !item.deleted);
+    const search = low(els.avulsoSearch?.value || '');
+    const visible = search ? entries.filter(item => low([
+      item.tracking, item.cep, item.city, item.bairro, item.status
+    ].join(' ')).includes(search)) : entries;
+    if (els.avulsoCount) {
+      els.avulsoCount.textContent = `${number(entries.length)} ${plural(entries.length, 'cadastrada', 'cadastradas')}`;
+    }
+    setAvulsoMessage(`${number(entries.length)} ${plural(entries.length, 'BR avulsa cadastrada', 'BRs avulsas cadastradas')}.`);
+    if (!els.avulsoTable) return;
+    els.avulsoTable.innerHTML = visible.map(item => {
+      const createdAt = Date.parse(item.createdAt);
+      const dateText = Number.isFinite(createdAt) ? new Date(createdAt).toLocaleString('pt-BR') : '-';
+      const baseStatus = statusConfig[item.status]
+        ? statusPill(item.status)
+        : `<span class="status-pill st-other">${html(raw(item.row, 'status') || item.status)}</span>`;
+      return `<tr>
+        <td>${html(item.tracking)}</td>
+        <td>${html(item.cep)}</td>
+        <td>${html(item.city)}</td>
+        <td>${html(item.bairro)}</td>
+        <td>${statusPill('Avulso')}</td>
+        <td>${baseStatus}</td>
+        <td>${html(dateText)}</td>
+        <td><button class="mini-button danger" type="button" data-remove-avulso="${html(item.key)}">Remover</button></td>
+      </tr>`;
+    }).join('') || `<tr><td colspan="8">${search ? 'Nenhuma BR encontrada.' : 'Nenhuma BR avulsa cadastrada na expectativa atual.'}</td></tr>`;
   }
 
   function routeStatsFor(rows) {
@@ -3890,7 +4670,7 @@
       ['Delivered', stats.delivered, `${percent(stats.delivered, stats.total)} finalizado`],
       ['Pendentes', routePending(stats), 'Ainda exigem acompanhamento'],
       ['Received', stats.received, 'No hub ou avaria cadastrada'],
-      ['Assigned', stats.assigned, 'Atribuídos/separação'],
+      ['Hub Atribuído', stats.assigned, 'Rota já atribuída'],
       ['Delivering', stats.delivering, 'Em rota'],
       ['SOC LH', stats.socLH, 'Transportado no line haul'],
       ['OnHold', stats.hold, 'Com tratativa operacional']
@@ -4005,7 +4785,7 @@
       `Delivered: ${number(stats.delivered)}`,
       `Pendentes: ${number(routePending(stats))}`,
       `Received: ${number(stats.received)}`,
-      `Assigned: ${number(stats.assigned)}`,
+      `Hub Atribuído: ${number(stats.assigned)}`,
       `Delivering: ${number(stats.delivering)}`,
       `SOC LH: ${number(stats.socLH)}`,
       `OnHold: ${number(stats.hold)}`,
@@ -4019,30 +4799,65 @@
     navigator.clipboard?.writeText(text);
   }
 
-  function renderAll() {
-    conference.rebuild(state.importId ? importEpochFromId(state.importId) : 0);
-    const stats = summarize();
-    renderColumnReview();
-    renderGlobalFilters();
-    renderKpis(stats);
-    renderGoals(stats);
+  function renderActiveView(viewId, stats) {
     renderPriority(stats);
-    renderCityRadar(stats);
-    renderOperationMap(stats);
-    renderManager(stats);
-    renderHistory();
-    renderQuality();
-    refreshCepCount();
-    renderManualCepRegistry();
-    renderStatusDashboard();
-    if (activeViewId() === 'lh-table') renderLhTable();
-    renderTables(stats);
-    renderDamageView();
-    if (activeViewId() === 'route') renderRouteCalculator();
+    switch (viewId) {
+      case 'dashboard':
+        renderGlobalFilters();
+        renderKpis(stats);
+        renderGoals(stats);
+        renderCityRadar(stats);
+        renderOperationMap(stats);
+        break;
+      case 'columns':
+        renderColumnReview();
+        break;
+      case 'manager':
+        renderManager(stats);
+        break;
+      case 'history':
+        renderHistory();
+        break;
+      case 'quality':
+        renderQuality();
+        break;
+      case 'route':
+        renderRouteCalculator();
+        break;
+      case 'received':
+      case 'assigned':
+      case 'soc-lh':
+      case 'on-hold':
+      case 'cities':
+      case 'drivers':
+        if (viewId === 'cities') {
+          renderManualCepRegistry();
+          renderTrackingLocationStatus();
+        }
+        renderTables(stats);
+        break;
+      case 'damage':
+        renderDamageView();
+        break;
+      case 'avulsos':
+        renderAvulsoView();
+        break;
+      case 'bipagem':
+        renderScanView();
+        break;
+      case 'search':
+        renderSearch();
+        break;
+    }
+  }
 
-    if (activeViewId() === 'search') renderSearch();
+  function renderAll(options = {}) {
+    const stats = summarize();
+    state.stats = stats;
+    renderActiveView(options.view || activeViewId(), stats);
+    refreshCepCount();
     els.emptyState.classList.toggle('hidden', stats.total > 0);
-    els.lastUpdate.textContent = stats.total ? new Date().toLocaleString('pt-BR') : 'Aguardando importação';
+    els.lastUpdate.textContent = state.importedAt ? new Date(state.importedAt).toLocaleString('pt-BR') : 'Aguardando importação';
     runWhenIdle(() => {
       repairVisibleText();
       refreshIcons();
@@ -4079,168 +4894,10 @@
     window.setTimeout(fn, 0);
   }
 
-  function isSpreadsheetImportName(filename) {
-    return /\.(csv|xlsx|xls)$/i.test(clean(filename));
-  }
-
-  function isZipImportName(filename) {
-    return /\.zip$/i.test(clean(filename));
-  }
-
-  function isSupportedImportName(filename) {
-    return isSpreadsheetImportName(filename) || isZipImportName(filename);
-  }
-
-  function zipEntryDisplayName(zipName, entryName) {
-    const safeEntry = clean(entryName).replace(/^\/+/, '');
-    return `${clean(zipName)} > ${safeEntry}`;
-  }
-
-  function decodeZipEntryName(bytes, useUtf8) {
-    if (!bytes?.length) return '';
-    try {
-      return new TextDecoder(useUtf8 ? 'utf-8' : 'utf-8').decode(bytes);
-    } catch (error) {
-      return Array.from(bytes, byte => String.fromCharCode(byte)).join('');
-    }
-  }
-
-  function findZipEndOfCentralDirectory(view) {
-    const minOffset = Math.max(0, view.byteLength - 22 - 65535);
-    for (let offset = view.byteLength - 22; offset >= minOffset; offset -= 1) {
-      if (view.getUint32(offset, true) === 0x06054b50) return offset;
-    }
-    return -1;
-  }
-
-  function listZipEntries(buffer) {
-    const view = new DataView(buffer);
-    const eocdOffset = findZipEndOfCentralDirectory(view);
-    if (eocdOffset < 0) throw new Error('ZIP invÃ¡lido ou corrompido.');
-
-    const totalEntries = view.getUint16(eocdOffset + 10, true);
-    const centralDirectoryOffset = view.getUint32(eocdOffset + 16, true);
-    if (centralDirectoryOffset === 0xffffffff) {
-      throw new Error('ZIP64 ainda nÃ£o Ã© suportado nesta versÃ£o offline.');
-    }
-
-    const entries = [];
-    let offset = centralDirectoryOffset;
-    for (let index = 0; index < totalEntries; index += 1) {
-      if (view.getUint32(offset, true) !== 0x02014b50) {
-        throw new Error('NÃ£o foi possÃ­vel ler o Ã­ndice do ZIP.');
-      }
-      const flags = view.getUint16(offset + 8, true);
-      const method = view.getUint16(offset + 10, true);
-      const compressedSize = view.getUint32(offset + 20, true);
-      const uncompressedSize = view.getUint32(offset + 24, true);
-      const filenameLength = view.getUint16(offset + 28, true);
-      const extraLength = view.getUint16(offset + 30, true);
-      const commentLength = view.getUint16(offset + 32, true);
-      const localHeaderOffset = view.getUint32(offset + 42, true);
-      const nameBytes = new Uint8Array(buffer, offset + 46, filenameLength);
-      const name = decodeZipEntryName(nameBytes, Boolean(flags & 0x0800)).replaceAll('\\', '/');
-      entries.push({
-        name,
-        method,
-        compressedSize,
-        uncompressedSize,
-        localHeaderOffset,
-        directory: name.endsWith('/')
-      });
-      offset += 46 + filenameLength + extraLength + commentLength;
-    }
-    return entries;
-  }
-
-  async function inflateZipEntryData(compressedBuffer, method) {
-    if (method === 0) return compressedBuffer;
-    if (method !== 8) {
-      throw new Error(`ZIP usa compressÃ£o nÃ£o suportada (${method}). Recompacte em ZIP comum ou envie a planilha fora do ZIP.`);
-    }
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('Seu navegador nÃ£o consegue descompactar ZIP offline. Use Chrome/Edge atualizado ou envie CSV/XLSX direto.');
-    }
-    try {
-      const stream = new Blob([compressedBuffer]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      return await new Response(stream).arrayBuffer();
-    } catch (error) {
-      throw new Error('NÃ£o foi possÃ­vel descompactar o ZIP. Envie um ZIP comum ou a planilha CSV/XLSX direto.');
-    }
-  }
-
-  async function readZipEntryBuffer(zipBuffer, entry) {
-    const view = new DataView(zipBuffer);
-    const offset = entry.localHeaderOffset;
-    if (view.getUint32(offset, true) !== 0x04034b50) {
-      throw new Error(`Entrada invÃ¡lida no ZIP: ${entry.name}`);
-    }
-    const filenameLength = view.getUint16(offset + 26, true);
-    const extraLength = view.getUint16(offset + 28, true);
-    const dataOffset = offset + 30 + filenameLength + extraLength;
-    const compressedBuffer = zipBuffer.slice(dataOffset, dataOffset + entry.compressedSize);
-    const data = await inflateZipEntryData(compressedBuffer, entry.method);
-    if (entry.uncompressedSize && data.byteLength !== entry.uncompressedSize) {
-      console.warn('Tamanho extraÃ­do diferente do informado no ZIP', entry.name, data.byteLength, entry.uncompressedSize);
-    }
-    return data;
-  }
-
-  function fileFromZipEntry(zipFile, entry, data) {
-    const filename = zipEntryDisplayName(zipFile.name, entry.name);
-    const type = /\.csv$/i.test(entry.name)
-      ? 'text/csv'
-      : /\.xlsx$/i.test(entry.name)
-        ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        : 'application/vnd.ms-excel';
-    return new File([data], filename, { type });
-  }
-
-  async function extractImportFilesFromZip(zipFile) {
-    setCloudStatus(`ImportaÃ§Ã£o: abrindo ZIP ${zipFile.name}...`, 'warn');
-    await nextFrame();
-    const zipBuffer = await zipFile.arrayBuffer();
-    const entries = listZipEntries(zipBuffer)
-      .filter(entry => !entry.directory)
-      .filter(entry => !/^__MACOSX\//i.test(entry.name))
-      .filter(entry => isSpreadsheetImportName(entry.name));
-
-    if (!entries.length) {
-      throw new Error(`Nenhuma planilha CSV, XLSX ou XLS foi encontrada dentro de ${zipFile.name}.`);
-    }
-
-    const extracted = [];
-    for (const entry of entries) {
-      setCloudStatus(`ImportaÃ§Ã£o: extraindo ${entry.name}...`, 'warn');
-      await nextFrame();
-      const data = await readZipEntryBuffer(zipBuffer, entry);
-      extracted.push(fileFromZipEntry(zipFile, entry, data));
-    }
-    return extracted;
-  }
-
-  async function prepareImportFiles(files) {
-    const preparedFiles = [];
-    const importNames = [];
-    for (const file of files) {
-      const filename = clean(file.name);
-      if (isZipImportName(filename)) {
-        const extracted = await extractImportFilesFromZip(file);
-        extracted.forEach(item => {
-          preparedFiles.push(item);
-          importNames.push(item.name);
-        });
-      } else if (isSpreadsheetImportName(filename)) {
-        preparedFiles.push(file);
-        importNames.push(filename);
-      }
-    }
-    return { files: preparedFiles, names: importNames };
-  }
-
   const debouncedGlobalSearch = debounce(() => renderSearch(), 160);
   const debouncedModalSearch = debounce(() => renderModalRows(), 160);
   const debouncedDamagePreview = debounce(() => updateDamagePreview(), 140);
+  const debouncedAvulsoPreview = debounce(() => updateAvulsoPreview(), 140);
 
   function setImportBusy(isBusy, message = '') {
     importInProgress = isBusy;
@@ -4253,23 +4910,78 @@
     [els.saveCloudBtn, els.loadCloudBtn].forEach(button => {
       if (button) button.disabled = isBusy;
     });
+    if (els.trackingLocationImportBtn) els.trackingLocationImportBtn.disabled = isBusy;
+    if (els.trackingLocationFileInput) els.trackingLocationFileInput.disabled = isBusy;
+    if (els.scanImportBtn) els.scanImportBtn.disabled = isBusy;
+    if (els.scanFileInput) els.scanFileInput.disabled = isBusy;
+    if (els.scanJsonApply) els.scanJsonApply.disabled = isBusy;
+    if (els.scanJsonDay) els.scanJsonDay.disabled = isBusy;
     if (message) setCloudStatus(message, isBusy ? 'warn' : 'ok');
+    if (!isBusy && cloudSavePending && !cloudSaveInProgress && !cloudSaveTimer && cloudRetryAttempt < CLOUD_SAVE_RETRY_DELAYS.length && currentSession?.access_token && supabaseClient) {
+      cloudSaveTimer = window.setTimeout(() => saveCloudState(), 900);
+    }
+  }
+
+  // Also embedded in the import worker. CSV operator names may be UTF-8 or Windows-1252.
+  function readScanWorkbook(data, filename) {
+    if (!/\.csv$/i.test(filename)) return XLSX.read(data, { type: 'array' });
+    const bytes = new Uint8Array(data);
+    let text;
+    if (bytes[0] === 255 && bytes[1] === 254) text = new TextDecoder('utf-16le').decode(bytes);
+    else if (bytes[0] === 254 && bytes[1] === 255) text = new TextDecoder('utf-16be').decode(bytes);
+    else {
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch { text = new TextDecoder('windows-1252').decode(bytes); }
+    }
+    return XLSX.read(text, { type: 'string', raw: true });
+  }
+
+  // Keep only the four fields needed for reconciliation. Never transfer the raw backup to the UI or the cloud.
+  async function readSanlogEvents(file) {
+    if (file.size > 256 * 1024 * 1024) throw new Error('O JSON excede 256 MB. Exporte um relatório menor.');
+    const text = await file.text();
+    let data;
+    try { data = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text); }
+    catch { throw new Error('JSON inválido. Confira o arquivo exportado pela SanLog.'); }
+    if (data?.formato !== 'sanlog-unificado-v1' || !Array.isArray(data.eventos)) {
+      throw new Error('Formato incompatível. Selecione um JSON sanlog-unificado-v1 com a lista de eventos.');
+    }
+    const field = value => typeof value === 'string' ? value.trim() : '';
+    const rows = [];
+    const optionalHeaders = new Set();
+    for (const event of data.eventos) {
+      if (event?.kind !== 'eventoDetalhado') continue;
+      const day = field(event.diaRelatorio);
+      const ms = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(day + 'T00:00:00Z') : NaN;
+      const valid = Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+      const row = { BR: field(event.code), Status: field(event.status), Operador: field(event.operador) || field(event.operator), diaRelatorio: valid ? day : '' };
+      if (field(event.time)) { row.Horário = field(event.time); optionalHeaders.add('Horário'); }
+      const error = field(event.motivoErro) || field(event.erro), result = field(event.resultado);
+      if (error) { row.Erro = error; optionalHeaders.add('Erro'); }
+      if (result) { row.Resultado = result; optionalHeaders.add('Resultado'); }
+      rows.push(row);
+    }
+    for (const key of optionalHeaders) for (const row of rows) row[key] ??= '';
+    return rows;
   }
 
   function createImportWorker() {
     if (!window.Worker || !window.Blob || !window.URL) return null;
     const workerCode = `
       let libsReady = false;
+      ${readScanWorkbook.toString()}
+      ${readSanlogEvents.toString()}
       function postProgress(message) { self.postMessage({ type: 'progress', message }); }
       function cleanText(value) { return String(value ?? '').trim(); }
-      function loadLibs(baseUrl) {
+      function loadLibs(baseUrl, needsZip) {
         if (!libsReady) {
           importScripts(baseUrl + 'vendor/xlsx.full.min.js');
           libsReady = true;
         }
+        if (needsZip && typeof JSZip === 'undefined') importScripts(baseUrl + 'vendor/jszip.min.js');
       }
-      function importWorkbookRows(buffer, filename, targetRows) {
-        const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+      function importWorkbookRows(buffer, filename, targetRows, scan) {
+        const workbook = scan ? readScanWorkbook(buffer, filename) : XLSX.read(buffer, { type: 'array', cellDates: false });
         workbook.SheetNames.forEach(sheetName => {
           const sheet = workbook.Sheets[sheetName];
           const json = XLSX.utils.sheet_to_json(sheet, { defval: '', blankrows: false });
@@ -4279,20 +4991,32 @@
         });
       }
       self.onmessage = async event => {
-        const { files, baseUrl } = event.data || {};
+        const { files, baseUrl, scan } = event.data || {};
         const rows = [];
         try {
           const list = Array.from(files || []);
-          loadLibs(baseUrl);
+          if (scan === 'sanlog') {
+            self.postMessage({ type: 'done', rows: await readSanlogEvents(list[0]) });
+            return;
+          }
+          const needsZip = list.some(file => cleanText(file.name).toLowerCase().endsWith('.zip'));
+          loadLibs(baseUrl, needsZip);
           for (let i = 0; i < list.length; i += 1) {
             const file = list[i];
             const filename = cleanText(file.name);
             postProgress('Importando ' + filename + '...');
             if (filename.toLowerCase().endsWith('.zip')) {
-              throw new Error('ZIP precisa ser extraido antes do modo rapido.');
+              if (typeof JSZip === 'undefined') throw new Error('Biblioteca ZIP não carregou.');
+              const zip = await JSZip.loadAsync(await file.arrayBuffer());
+              const entries = Object.values(zip.files).filter(entry => !entry.dir && /\\.(csv|xlsx|xls)$/i.test(entry.name));
+              for (const entry of entries) {
+                postProgress('Lendo ' + entry.name + '...');
+                const data = await entry.async('arraybuffer');
+                importWorkbookRows(data, filename + '/' + entry.name, rows, scan);
+              }
             } else if (/\\.(csv|xlsx|xls)$/i.test(filename)) {
               const data = await file.arrayBuffer();
-              importWorkbookRows(data, filename, rows);
+              importWorkbookRows(data, filename, rows, scan);
             }
           }
           self.postMessage({ type: 'done', rows });
@@ -4310,9 +5034,9 @@
     }
   }
 
-  function importFilesWithWorker(files) {
+  function importFilesWithWorker(files, scan = false) {
     const worker = createImportWorker();
-    if (!worker) return Promise.reject(new Error('Worker indisponível'));
+    if (!worker) return scan === 'sanlog' ? readSanlogEvents(files[0]) : Promise.reject(new Error('Worker indisponível'));
     const baseUrl = new URL('./', window.location.href).href;
     return new Promise((resolve, reject) => {
       let finished = false;
@@ -4345,7 +5069,7 @@
         worker.terminate();
         reject(error);
       };
-      worker.postMessage({ files: Array.from(files), baseUrl });
+      worker.postMessage({ files: Array.from(files), baseUrl, scan });
     });
   }
 
@@ -4360,6 +5084,41 @@
     return allRows;
   }
 
+  function validateExpectation(rows) {
+    const sheets = new Map(), unique = new Map();
+    for (const row of rows) {
+      const source = JSON.stringify([row.__file, row.__sheet]);
+      if (!sheets.has(source)) sheets.set(source, []);
+      sheets.get(source).push(row);
+    }
+    let repeated = 0;
+    for (const group of sheets.values()) {
+      const cols = detectColumns(group);
+      const sheet = clean(group[0].__sheet);
+      const namedStatus = statusConfig[normalizeStatus(sheet)] && !['(vazio)', 'Other'].includes(normalizeStatus(sheet)) ? sheet : '';
+      if (!cols.tracking || (!cols.status && !namedStatus)) {
+        throw new Error(`Falta a coluna de BR ou de status em ${group[0].__file} / ${sheet}. A expectativa anterior foi mantida`);
+      }
+      for (const row of group) {
+        const key = trackingLocationKey(row[cols.tracking]);
+        const status = clean(row[cols.status] || namedStatus);
+        if (!key || !status) throw new Error(`Há uma linha sem BR ou status em ${group[0].__file} / ${sheet}. A expectativa anterior foi mantida`);
+        const prior = unique.get(key);
+        if (prior && normalizeStatus(status) !== normalizeStatus(prior.status)) {
+          throw new Error(`A BR ${key} tem status divergentes no lote. Confira os arquivos; a expectativa anterior foi mantida`);
+        }
+        if (prior) repeated++;
+        const staged = prior || { ...row, tracking: key, status };
+        for (const type of ['city', 'bairro', 'cep', 'driver', 'driverId']) {
+          const item = clean(row[cols[type]]);
+          if (item && !staged[type]) staged[type] = item;
+        }
+        if (!prior) unique.set(key, staged);
+      }
+    }
+    return { rows: [...unique.values()], repeated };
+  }
+
   async function handleFiles(files) {
     if (!files || !files.length) return;
     if (importInProgress) {
@@ -4367,15 +5126,8 @@
       return;
     }
     const selectedFiles = Array.from(files);
-    const unsupportedFiles = selectedFiles.filter(file => !isSupportedImportName(file.name));
-    if (unsupportedFiles.length) {
-      alert(`Arquivo nao suportado nesta versao offline: ${unsupportedFiles.map(file => file.name).join(', ')}. Envie CSV, XLSX, XLS ou ZIP.`);
-      return;
-      alert(`Arquivo não suportado nesta versão offline: ${unsupportedFiles.map(file => file.name).join(', ')}. Envie CSV, XLSX ou XLS.`);
-      return;
-    }
     if (typeof XLSX === 'undefined' && !window.Worker) {
-      alert('A biblioteca XLSX não carregou. Confira se a pasta vendor está junto do dashboard.');
+      alert('A biblioteca XLSX não carregou. Abra com internet ativa para importar planilhas.');
       return;
     }
 
@@ -4383,37 +5135,38 @@
     await nextFrame();
 
     try {
-      captureTreatmentRegistryFromRows();
-      const prepared = await prepareImportFiles(selectedFiles);
-      const validFiles = prepared.files;
-      if (!validFiles.length) {
-        alert('Nenhuma planilha valida foi encontrada. Envie a LH em CSV, XLSX, XLS ou ZIP.');
-        return;
-      }
-
       let allRows = [];
       try {
-        allRows = await importFilesWithWorker(validFiles);
+        allRows = await importFilesWithWorker(selectedFiles);
       } catch (workerError) {
         console.warn('importFilesWithWorker fallback', workerError);
         if (typeof XLSX === 'undefined') throw workerError;
         setCloudStatus('Importação: usando modo compatível...', 'warn');
-        allRows = await importFilesFallback(validFiles);
+        allRows = await importFilesFallback(selectedFiles);
       }
 
       if (!allRows.length) {
-        alert('Nenhuma planilha valida foi encontrada. Envie a LH em CSV, XLSX, XLS ou ZIP.');
-        return;
-        alert('Nenhuma planilha válida foi encontrada. Envie a LH em CSV, XLSX ou XLS.');
+        alert('Nenhuma planilha válida foi encontrada. Envie CSV, XLSX, XLS ou um ZIP com esses arquivos.');
         return;
       }
 
-      setCloudStatus(`Importação: ${number(allRows.length)} pacotes lidos. Montando dashboard...`, 'warn');
+      const staged = validateExpectation(allRows);
+      allRows = staged.rows;
+      if (state.rows.length >= 1000 && allRows.length < state.rows.length / 2 &&
+          trackingDay(state.importedAt) === trackingDay(new Date().toISOString()) &&
+          !window.confirm(`A nova expectativa tem ${number(allRows.length)} BRs; a atual tem ${number(state.rows.length)}. Substituir mesmo assim?`)) {
+        setCloudStatus('Importação cancelada. A expectativa anterior foi mantida.', 'warn');
+        return;
+      }
+      captureTreatmentRegistryFromRows();
+      setCloudStatus(`Importação: ${number(allRows.length)} pacotes únicos. Montando dashboard...`, 'warn');
       await nextFrame();
 
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      state.importFiles = prepared.names;
+      resetScanResult();
+      state.importedAt = new Date().toISOString();
+      state.importFiles = selectedFiles.map(file => file.name);
       state.routeCities = [];
       state.routeCity = '';
       state.routeSelectionTouched = false;
@@ -4421,18 +5174,23 @@
       clearFilters();
       state.headers = detectHeaders(allRows);
       state.detectedColumns = detectColumns(allRows);
+      for (const type of Object.keys(columnHints)) {
+        if (state.headers.includes(type)) state.detectedColumns[type] = type;
+      }
       state.columns = { ...state.detectedColumns };
-      setCloudStatus(`Importação: aplicando tratativas salvas ${CLOUD_STATE_ENABLED ? 'na nuvem' : 'localmente'}...`, 'warn');
+      reapplyDayMap();
+      setCloudStatus('Importação: sincronizando tratativas salvas...', 'warn');
       await syncProtectedDataFromCloud({ silent: true, applyToRows: false });
       applyManualCepRegistryToRows();
       applyDamageRegistryToRows();
+      applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
-
+      const matchedScans = matchWaitingScans();
       await nextFrame();
-      renderAll();
+      renderAll({ view: 'dashboard' });
       saveCurrentImport(state.stats);
-      setView('dashboard');
-      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes carregados. Salvando ${CLOUD_STATE_ENABLED ? 'na nuvem' : 'localmente'}...`, 'ok');
+      setView('dashboard', { skipRender: true });
+      setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes únicos${staged.repeated ? `; ${number(staged.repeated)} linha(s) repetida(s) consolidada(s)` : ''}.${matchedScans ? ` Bipagens do dia vinculadas: ${number(matchedScans)}.` : ''} Salvando na nuvem...`, 'ok');
       scheduleCloudSave(1200);
     } catch (error) {
       console.error('handleFiles', error);
@@ -4444,22 +5202,30 @@
     }
   }
 
-  async function importExpectationFile(file, targetRows) {
+  async function importExpectationFile(file, targetRows, scan = false) {
     const filename = clean(file.name);
-    if (isZipImportName(filename)) {
-      const extracted = await extractImportFilesFromZip(file);
-      for (const item of extracted) {
-        await importExpectationFile(item, targetRows);
+    if (filename.toLowerCase().endsWith('.zip')) {
+      if (typeof JSZip === 'undefined') {
+        if (scan) throw new Error('Biblioteca ZIP indisponível.');
+        alert('A biblioteca ZIP não carregou. Confira se vendor/jszip.min.js foi publicado junto com o dashboard.');
+        return;
+      }
+      const zip = await JSZip.loadAsync(await file.arrayBuffer());
+      const entries = Object.values(zip.files)
+        .filter(entry => !entry.dir && /\.(csv|xlsx|xls)$/i.test(entry.name));
+      for (const entry of entries) {
+        const data = await entry.async('arraybuffer');
+        importWorkbookRows(data, `${filename}/${entry.name}`, targetRows, scan);
       }
       return;
     }
-    if (!isSpreadsheetImportName(filename)) return;
+    if (!/\.(csv|xlsx|xls)$/i.test(filename)) return;
     const data = await file.arrayBuffer();
-    importWorkbookRows(data, filename, targetRows);
+    importWorkbookRows(data, filename, targetRows, scan);
   }
 
-  function importWorkbookRows(data, filename, targetRows) {
-    const workbook = XLSX.read(data, { type: 'array' });
+  function importWorkbookRows(data, filename, targetRows, scan = false) {
+    const workbook = scan ? readScanWorkbook(data, filename) : XLSX.read(data, { type: 'array' });
     workbook.SheetNames.forEach(sheetName => {
       const json = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
       json.forEach(row => targetRows.push({ ...row, __file: filename, __sheet: sheetName }));
@@ -4483,9 +5249,12 @@
       status: '',
       city: '',
       bairro: '',
+      at: '',
       driver: '',
       sort: 'default'
     };
+    state.modalRenderLimit = 300;
+    state.modalRenderSignature = '';
     if (els.modalSearch) els.modalSearch.value = '';
     if (els.modalStatusFilter) els.modalStatusFilter.value = '';
     if (els.modalCityFilter) els.modalCityFilter.value = '';
@@ -4495,7 +5264,7 @@
   }
 
   function modalOptionList(rows, getter) {
-    return Array.from(new Set(rows.map(getter).map(clean).filter(Boolean)))
+    return Array.from(new Set(rows.map(getter))).filter(Boolean)
       .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }));
   }
 
@@ -4513,7 +5282,6 @@
     const bairroRows = state.modalFilters.city
       ? cityRows.filter(row => value(row, 'city') === state.modalFilters.city)
       : cityRows;
-
     fillModalSelect(els.modalStatusFilter, modalOptionList(baseRows, row => displayStatusOf(row)), 'Todos', state.modalFilters.status);
     fillModalSelect(els.modalCityFilter, modalOptionList(cityRows, row => value(row, 'city')), 'Todas', state.modalFilters.city);
     fillModalSelect(els.modalBairroFilter, modalOptionList(bairroRows, row => value(row, 'bairro')), 'Todos', state.modalFilters.bairro);
@@ -4534,6 +5302,7 @@
   function filteredModalRows() {
     const filters = state.modalFilters || {};
     const query = low(filters.search);
+    if (!query && !filters.status && !filters.city && !filters.bairro && !filters.driver && (!filters.sort || filters.sort === 'default')) return state.currentRows || [];
     const rows = (state.currentRows || []).filter(row => {
       if (filters.status && displayStatusOf(row) !== filters.status) return false;
       if (filters.city && value(row, 'city') !== filters.city) return false;
@@ -4547,32 +5316,19 @@
     return rows;
   }
 
-  function renderModalRows(page = 0) {
-    applyTreatmentRegistryToRows();
+  function renderModalRows() {
     renderModalHeader();
+    const filterSignature = JSON.stringify(state.modalFilters || {});
+    if (state.modalRenderSignature !== filterSignature) {
+      state.modalRenderSignature = filterSignature;
+      state.modalRenderLimit = 300;
+    }
     const filteredRows = filteredModalRows();
     state.modalVisibleRows = filteredRows;
-    els.modalSubtitle.textContent = `${number(filteredRows.length)} de ${number(state.currentRows.length)} pacotes encontrados`;
-    const size = 100;
-    const rows = filteredRows.slice(page * size, (page + 1) * size);
-    if (filteredRows.length > size) {
-      els.modalSubtitle.append(' · ' + (page + 1) + ' / ' + Math.ceil(filteredRows.length / size) + ' ');
-      for (const delta of [-1,1]) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'mini-button';
-        button.textContent = delta < 0 ? 'Anterior' : 'Próxima';
-        button.disabled = page + delta < 0 || (page + delta) * size >= filteredRows.length;
-        button.onclick = () => {
-          renderModalRows(page + delta);
-          els.modalRows.closest('.table-wrap').scrollTop = 0;
-        };
-        els.modalSubtitle.append(button);
-      }
-    }
+    const rows = filteredRows.slice(0, state.modalRenderLimit);
     const actionable = isReceivedActionModal();
     const damageDetail = isDamageDetailModal();
-    els.modalRows.innerHTML = rows.map(row => {
+    const renderedRows = rows.map(row => {
       if (actionable) return renderReceivedActionRow(row);
       if (damageDetail) return renderDamageDetailRow(row);
       return `
@@ -4584,18 +5340,26 @@
         <td>${html(value(row, 'bairro'))}</td>
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
-        <td class="cf-note">${conference.treatmentHtml(brOf(row), latestTreatmentOf(row))}</td>
+        <td>${html(copiedTreatment(row))}</td>
       </tr>
     `;
-    }).join('') || `<tr><td colspan="8">Nada encontrado com os filtros atuais.</td></tr>`;
+    }).join('');
+    const remaining = filteredRows.length - rows.length;
+    els.modalSubtitle.textContent = `${number(filteredRows.length)} de ${number(state.currentRows.length)} pacotes encontrados${remaining > 0 ? `; mostrando ${number(rows.length)}` : ''}`;
+    const colspan = 8;
+    const moreRow = remaining > 0
+      ? `<tr><td colspan="${colspan}" class="modal-more-row"><button class="mini-button" type="button" data-modal-more>Carregar mais ${number(Math.min(300, remaining))} pacotes (${number(remaining)} restantes)</button></td></tr>`
+      : '';
+    els.modalRows.innerHTML = renderedRows || `<tr><td colspan="${colspan}">Nada encontrado com os filtros atuais.</td></tr>`;
+    if (moreRow) els.modalRows.insertAdjacentHTML('beforeend', moreRow);
   }
 
   function renderModalHeader() {
-      els.modalHeader.innerHTML = '<th>Tracking</th><th>Status</th><th>CEP</th><th>Cidade</th><th>Bairro</th><th>Driver ID</th><th>Driver</th><th>Tratativa</th>';
+    els.modalHeader.innerHTML = '<th>Tracking</th><th>Status</th><th>CEP</th><th>Cidade</th><th>Bairro</th><th>Driver ID</th><th>Driver</th><th>Tratativa</th>';
   }
 
   function isReceivedActionModal() {
-    return ['Hub_Received', 'SOC_LHTransported'].includes(state.currentFilter?.kind);
+    return ['Hub_Received', 'SOC_LHTransported', 'Other'].includes(state.currentFilter?.kind);
   }
 
   function isDamageDetailModal() {
@@ -4612,16 +5376,22 @@
         <td>${html(value(row, 'bairro'))}</td>
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
-        <td class="cf-note">${conference.treatmentHtml(brOf(row), latestTreatmentOf(row, 'Avaria registrada'))}</td>
+        <td>${html(latestTreatmentOf(row, 'Avaria registrada'))}</td>
       </tr>
     `;
   }
 
   function renderReceivedActionRow(row) {
-    const baseKind = state.currentFilter?.kind === 'SOC_LHTransported' || isSocLH(statusOf(row))
+    const currentStatus = statusOf(row);
+    const baseKind = state.currentFilter?.kind === 'Other' || isOtherStatus(currentStatus)
+      ? currentStatus
+      : state.currentFilter?.kind === 'SOC_LHTransported' || isSocLH(currentStatus)
       ? 'SOC_LHTransported'
       : 'Hub_Received';
-    const baseLabel = isDamageRow(row) ? 'Avaria' : (baseKind === 'SOC_LHTransported' ? 'SOC LH' : 'Received');
+    const baseLabel = isDamageRow(row)
+      ? 'Avaria'
+      : (isOtherStatus(baseKind) ? baseKind : (baseKind === 'SOC_LHTransported' ? 'SOC LH' : 'Received'));
+    const treatmentText = displayedTreatment(row);
     return `
       <tr>
         <td>${html(value(row, 'tracking'))}</td>
@@ -4636,7 +5406,8 @@
         <td>${html(value(row, 'bairro'))}</td>
         <td>${html(value(row, 'driverId'))}</td>
         <td>${html(value(row, 'driver'))}</td>
-        <td class="cf-note">${conference.treatmentHtml(brOf(row))}<textarea class="treatment-input" aria-label="Tratativa manual" data-treatment-row="${html(row.__txfRowId || '')}" rows="2" placeholder="Tratativa manual">${html(latestTreatmentOf(row, ''))}</textarea>
+        <td>
+          <textarea class="treatment-input" data-treatment-row="${html(row.__txfRowId || '')}" rows="${Math.min(12, treatmentText.split('\n').length * 2)}" placeholder="Descreva a tratativa realizada">${html(treatmentText)}</textarea>
         </td>
       </tr>
     `;
@@ -4664,19 +5435,31 @@
     }
   }
 
+  // AVULSO belongs to the registry, not to the editable notes or scan history.
+  function withoutAvulsoLabel(text) {
+    return text.replace(/^AVULSO[ \t]*(?:\r?\n|$)/i, '');
+  }
+
+  function displayedTreatment(row) {
+    const note = latestTreatmentOf(row, '');
+    return isAvulsoRow(row) ? ['AVULSO', withoutAvulsoLabel(note)].filter(Boolean).join('\n') : note;
+  }
+
   function updateTreatment(rowId, text) {
     const row = state.rows.find(item => item.__txfRowId === rowId);
     if (!row) return;
-    const nextTreatment = clean(text);
+    const nextTreatment = clean(isAvulsoRow(row) ? withoutAvulsoLabel(text) : text);
     if ((latestTreatmentOf(row, '')) === nextTreatment) return;
-    row.__txfTratativa = nextTreatment;
-    const key = trackingKey(value(row, 'tracking'));
-    if (row.__txfDamage && state.damageRegistry[key]) {
-      state.damageRegistry[key].treatment = row.__txfTratativa;
-    }
-    rememberTreatment(row, { forceTouch: true });
+    storeRowTreatment(row, nextTreatment);
     scheduleManagerSummaryRefresh(120);
     scheduleCloudSave(2500);
+  }
+
+  function storeRowTreatment(row, text, scanNotes) {
+    row.__txfTratativa = text;
+    const key = trackingKey(value(row, 'tracking'));
+    if (row.__txfDamage && state.damageRegistry[key]) state.damageRegistry[key].treatment = text;
+    rememberTreatment(row, { forceTouch: true, scanNotes });
   }
 
   function syncTreatmentUi(rowId) {
@@ -4692,12 +5475,14 @@
     return [
       value(row, 'tracking'),
       statusOf(row),
+      displayStatusOf(row),
+      isAvulsoRow(row) ? 'AVULSO' : '',
       cepOf(row),
       value(row, 'city'),
       value(row, 'bairro'),
       value(row, 'driverId'),
       value(row, 'driver'),
-      combinedTreatment(row, ''),
+      latestTreatmentOf(row, ''),
       latestStatusActionOf(row)
     ].join(' ');
   }
@@ -4717,26 +5502,23 @@
     `).join('') || '<p class="muted">Nada encontrado.</p>';
   }
 
-  function clipboardCell(input) {
-    const text = String(input ?? '').replace(/[\t\r\n\u2028\u2029]+/g, ' ').trim();
-    return /^[=+@"-]/.test(text) ? "'" + text : text;
+  function copyRows(rows) {
+    const includeTreatment = rows.some(row => row.__txfTratativa || row.__txfStatusAction || isAvulsoRow(row));
+    const text = rows.map(row => [
+      value(row, 'tracking'),
+      statusOf(row),
+      cepOf(row),
+      value(row, 'city'),
+      value(row, 'bairro'),
+      value(row, 'driverId'),
+      value(row, 'driver'),
+      ...(includeTreatment ? [latestStatusActionOf(row), copiedTreatment(row)] : [])
+    ].join('\t')).join('\n');
+    navigator.clipboard?.writeText(text);
   }
 
-  async function copyRows(rows) {
-    const lines = ['BR\tSTATUS\tCEP\tCIDADE\tBAIRRO\tID\tDRIVER\tTRATATIVA'];
-    for (const row of rows) {
-      const status = displayStatusOf(row);
-      lines.push([
-        value(row, 'tracking'), statusConfig[status]?.label || status, cepOf(row),
-        value(row, 'city'), value(row, 'bairro'), value(row, 'driverId'), value(row, 'driver'),
-        conference.copyTreatment(brOf(row), latestStatusActionOf(row), latestTreatmentOf(row))
-      ].map(clipboardCell).join('\t'));
-    }
-    try {
-      await navigator.clipboard.writeText(lines.join('\r\n'));
-    } catch {
-      alert('Não foi possível copiar a lista. Verifique a permissão da área de transferência.');
-    }
+  function copiedTreatment(row) {
+    return displayedTreatment(row).replace(/[\r\n\t]+/g, ' | ');
   }
 
   function downloadPending() {
@@ -4746,7 +5528,7 @@
   }
 
   function exportHistory() {
-    const header = ['Data', 'Arquivos', 'Total', 'Delivered', 'Pendentes', 'Received', 'Assigned', 'Delivering', 'SOC LH', 'OnHold', 'SLA'];
+    const header = ['Data', 'Arquivos', 'Total', 'Delivered', 'Pendentes', 'Received', 'Hub Atribuído', 'Delivering', 'SOC LH', 'OnHold', 'SLA'];
     const body = state.history.map(item => [
       new Date(item.date).toLocaleString('pt-BR'),
       item.files.join(' | '),
@@ -4803,7 +5585,7 @@
   }
 
   function downloadRowsCsv(rows, filename) {
-    const includeTreatment = rows.some(row => combinedTreatment(row) || row.__txfStatusAction);
+    const includeTreatment = rows.some(row => row.__txfTratativa || row.__txfStatusAction);
     const header = ['Tracking', 'Status', 'CEP', 'Cidade', 'Bairro', 'Driver ID', 'Driver'].concat(includeTreatment ? ['Ação', 'Tratativa'] : []);
     const body = rows.map(row => [
       value(row, 'tracking'),
@@ -4813,7 +5595,7 @@
       value(row, 'bairro'),
       value(row, 'driverId'),
       value(row, 'driver'),
-      ...(includeTreatment ? [latestStatusActionOf(row), combinedTreatment(row, '')] : [])
+      ...(includeTreatment ? [latestStatusActionOf(row), latestTreatmentOf(row, '')] : [])
     ]);
     downloadCsv([header, ...body], filename);
   }
@@ -4829,19 +5611,21 @@
   }
 
   function bindAuthEvents() {
-    if (authEventsBound) return;
-    authEventsBound = true;
     els.authForm?.addEventListener('submit', handleAuthSubmit);
     els.logoutBtn?.addEventListener('click', handleLogout);
   }
 
   function bindEvents() {
+    const menu = document.getElementById('mobileNavToggle');
+    menu.addEventListener('click', () => {
+      const open = menu.closest('.sidebar').classList.toggle('menu-open');
+      menu.setAttribute('aria-expanded', String(open));
+    });
     document.querySelectorAll('.nav-button').forEach(button => {
       if (button.dataset.view) button.addEventListener('click', () => setView(button.dataset.view));
     });
-    els.monitorToggle?.addEventListener('click', () => toggleMonitoring());
-    els.statusToggle?.addEventListener('click', () => toggleStatusMenu());
-    els.toolsToggle?.addEventListener('click', () => toggleTools());
+    els.monitorToggle.addEventListener('click', () => toggleMonitoring());
+    els.toolsToggle.addEventListener('click', () => toggleTools());
 
 
     document.body.addEventListener('click', event => {
@@ -4871,7 +5655,7 @@
       const cityButton = event.target.closest('[data-city]');
       if (cityButton) {
         const kind = cityButton.dataset.cityKind || 'notDelivered';
-        const label = kind === 'Delivered' ? 'Entregues' : kind === 'Hub_Assigned' ? 'Hub Assigned' : 'Pendentes';
+        const label = kind === 'Delivered' ? 'Entregues' : kind === 'Hub_Assigned' ? 'Hub Atribuído' : 'Pendentes';
         openDetails({ kind, city: cityButton.dataset.city }, `${label}: ${cityButton.dataset.city}`);
       }
 
@@ -4890,6 +5674,9 @@
 
       const removeDamageButton = event.target.closest('[data-remove-damage]');
       if (removeDamageButton) removeDamageEntry(removeDamageButton.dataset.removeDamage);
+
+      const removeAvulsoButton = event.target.closest('[data-remove-avulso]');
+      if (removeAvulsoButton) removeAvulsoEntries([removeAvulsoButton.dataset.removeAvulso]);
 
       const deleteCepButton = event.target.closest('[data-delete-cep]');
       if (deleteCepButton) removeManualCepEntry(deleteCepButton.dataset.deleteCep);
@@ -4917,30 +5704,6 @@
     });
 
     document.body.addEventListener('change', event => {
-      const cityMultiAll = event.target.closest('[data-city-multi-all]');
-      if (cityMultiAll) {
-        updateCityMultiSelection(cityMultiAll.dataset.cityMultiAll, '', cityMultiAll.checked, true);
-        return;
-      }
-
-      const cityMulti = event.target.closest('[data-city-multi]');
-      if (cityMulti) {
-        updateCityMultiSelection(cityMulti.dataset.cityMulti, cityMulti.value, cityMulti.checked);
-        return;
-      }
-
-      const lhBairroMultiAll = event.target.closest('[data-lh-bairro-multi-all]');
-      if (lhBairroMultiAll) {
-        updateLhBairroSelection('', lhBairroMultiAll.checked, true);
-        return;
-      }
-
-      const lhBairroMulti = event.target.closest('[data-lh-bairro-multi]');
-      if (lhBairroMulti) {
-        updateLhBairroSelection(lhBairroMulti.value, lhBairroMulti.checked);
-        return;
-      }
-
       const statusSelect = event.target.closest('[data-status-row]');
       if (statusSelect) updateReceivedAction(statusSelect.dataset.statusRow, statusSelect.value);
 
@@ -4961,6 +5724,8 @@
     document.body.addEventListener('focusout', event => {
       const treatmentInput = event.target.closest('[data-treatment-row]');
       if (!treatmentInput) return;
+      const row = state.rows.find(item => item.__txfRowId === treatmentInput.dataset.treatmentRow);
+      if (row && isAvulsoRow(row)) treatmentInput.value = displayedTreatment(row);
       syncTreatmentUi(treatmentInput.dataset.treatmentRow);
       refreshManagerSummaryNow();
       if (state.rows.length) scheduleCloudSave(400, { markDirty: false });
@@ -4972,7 +5737,34 @@
       event.preventDefault();
       addDamageEntry();
     });
+    els.avulsoTracking.addEventListener('input', debouncedAvulsoPreview);
+    els.avulsoForm.addEventListener('submit', addAvulsoEntries);
+    els.removeAvulsosBtn.addEventListener('click', () => removeAvulsoEntries(parseAvulsoTrackings(), true));
+    els.removeAllAvulsosBtn.addEventListener('click', removeAllAvulsos);
+    els.avulsoSearch.addEventListener('input', renderAvulsoView);
     els.manualCepForm?.addEventListener('submit', addManualCepEntry);
+    els.trackingLocationImportBtn?.addEventListener('click', () => els.trackingLocationFileInput?.click());
+    els.trackingLocationFileInput?.addEventListener('change', event => handleTrackingLocationFile(event.target.files?.[0]));
+    els.scanImportBtn?.addEventListener('click', () => els.scanFileInput.click());
+    els.scanFileInput?.addEventListener('change', event => handleScanFile(event.target.files?.[0]));
+    els.scanRows?.addEventListener('toggle', expandScanReadings, true);
+    els.scanJsonDay?.addEventListener('change', event => describeScanJsonDay(event.target.value));
+    els.scanJsonApply?.addEventListener('click', () => confirmScanJsonDay(els.scanJsonDay.value));
+    els.scanJsonCancel?.addEventListener('click', () => { resetScanResult(); renderScanView(); });
+    els.scanFilter?.addEventListener('change', () => { scanPage = 0; renderScanView(); });
+    els.scanPrev?.addEventListener('click', () => { scanPage--; renderScanView(); });
+    els.scanNext?.addEventListener('click', () => { scanPage++; renderScanView(); });
+    els.activeScanSearch?.addEventListener('input', debounce(renderActiveScans, 140));
+    els.waitingScanSearch?.addEventListener('input', debounce(renderWaitingScans, 140));
+    els.waitingScanRows?.addEventListener('click', event => {
+      const button = event.target.closest('[data-cancel-scan]');
+      if (button) cancelWaitingScan(button.dataset.cancelScan);
+    });
+    els.activeScanRows?.addEventListener('click', event => {
+      const button = event.target.closest('[data-scan-br]');
+      if (button) removeScans(button.dataset.scanBr, button.dataset.scanNote);
+    });
+    els.clearScansBtn?.addEventListener('click', () => removeScans());
     els.routeDefaultBtn.addEventListener('click', () => {
       const cityGroups = groupedRouteStats(state.rows, row => value(row, 'city'));
       setRouteCities(routeCityDefaults(cityGroups));
@@ -4982,12 +5774,10 @@
       setRouteCities(cityGroups.map(group => group.name));
     });
     els.routeClearBtn.addEventListener('click', () => setRouteCities([]));
-    els.lhStatusFilter?.addEventListener('change', () => {
-      state.lhTable.status = els.lhStatusFilter.value || 'all';
-      renderLhTable();
-    });
-    els.receivedCityFilter?.addEventListener('change', event => {
-      if (event.target.closest('[data-city-multi], [data-city-multi-all]')) return;
+    els.receivedCityFilter.addEventListener('change', () => {
+      state.receivedMonitor.city = els.receivedCityFilter.value;
+      state.receivedMonitor.bairro = '';
+      renderReceivedMonitor();
     });
     els.receivedBairroFilter.addEventListener('change', () => {
       state.receivedMonitor.bairro = els.receivedBairroFilter.value;
@@ -4999,7 +5789,7 @@
     });
     const debouncedReceivedSearch = debounce(() => {
       const rows = receivedMonitorRows().filter(row => {
-        if (!citySelectionMatches(row, state.receivedMonitor)) return false;
+        if (state.receivedMonitor.city && value(row, 'city') !== state.receivedMonitor.city) return false;
         if (state.receivedMonitor.bairro && value(row, 'bairro') !== state.receivedMonitor.bairro) return false;
         return true;
       });
@@ -5034,8 +5824,10 @@
       state.assignedMonitor.search = els.assignedSearch.value;
       debouncedAssignedSearch();
     });
-    els.socLhCityFilter?.addEventListener('change', event => {
-      if (event.target.closest('[data-city-multi], [data-city-multi-all]')) return;
+    els.socLhCityFilter.addEventListener('change', () => {
+      state.socLhMonitor.city = els.socLhCityFilter.value;
+      state.socLhMonitor.bairro = '';
+      renderSocLhMonitor();
     });
     els.socLhBairroFilter.addEventListener('change', () => {
       state.socLhMonitor.bairro = els.socLhBairroFilter.value;
@@ -5047,7 +5839,7 @@
     });
     const debouncedSocLhSearch = debounce(() => {
       const rows = socLhMonitorRows().filter(row => {
-        if (!citySelectionMatches(row, state.socLhMonitor)) return false;
+        if (state.socLhMonitor.city && value(row, 'city') !== state.socLhMonitor.city) return false;
         if (state.socLhMonitor.bairro && value(row, 'bairro') !== state.socLhMonitor.bairro) return false;
         return true;
       });
@@ -5094,6 +5886,11 @@
       state.modalFilters.search = els.modalSearch.value;
       debouncedModalSearch();
     });
+    els.modalRows.addEventListener('click', event => {
+      if (!event.target.closest('[data-modal-more]')) return;
+      state.modalRenderLimit += 300;
+      renderModalRows();
+    });
     els.modalStatusFilter.addEventListener('change', () => {
       state.modalFilters.status = els.modalStatusFilter.value;
       renderModalFilterOptions();
@@ -5107,6 +5904,7 @@
     });
     els.modalBairroFilter.addEventListener('change', () => {
       state.modalFilters.bairro = els.modalBairroFilter.value;
+      renderModalFilterOptions();
       renderModalRows();
     });
     els.modalDriverFilter.addEventListener('change', () => {
@@ -5122,7 +5920,7 @@
       renderModalFilterOptions();
       renderModalRows();
     });
-    els.copyRowsBtn.addEventListener('click', () => copyRows(filteredModalRows()));
+    els.copyRowsBtn.addEventListener('click', () => copyRows(state.modalVisibleRows.length ? state.modalVisibleRows : state.currentRows));
     els.copySummaryBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.summary || 'Importe os arquivos para gerar o resumo.'));
     els.copyMissionBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.summary || 'Importe os arquivos para gerar a missão.'));
     els.copyMapBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.mapSummary || 'Importe os arquivos para gerar o mapa operacional.'));
@@ -5134,7 +5932,10 @@
     });
     els.copyActionPlanBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.actionPlanText || 'Importe os arquivos para gerar o plano de ação.'));
     els.downloadPendingBtn.addEventListener('click', downloadPending);
-    els.saveCloudBtn.addEventListener('click', () => saveCloudState());
+    els.saveCloudBtn.addEventListener('click', () => {
+      cloudRetryAttempt = 0;
+      saveCloudState();
+    });
     els.loadCloudBtn.addEventListener('click', () => loadCloudState());
     els.exportVisibleBtn.addEventListener('click', exportVisibleRows);
     els.exportIssuesBtn.addEventListener('click', exportIssues);
@@ -5148,17 +5949,19 @@
       els.columnMapper.querySelectorAll('select').forEach(select => {
         state.columns[select.dataset.columnType] = select.value;
       });
+      reapplyDayMap();
       setCloudStatus('Colunas: aplicando ajustes...', 'warn');
       await nextFrame();
       renderAll();
       saveCurrentImport(state.stats);
       setView('dashboard');
-      setCloudStatus('Colunas aplicadas. Salvando localmente...', 'ok');
+      setCloudStatus('Colunas aplicadas. Salvando na nuvem em segundo plano...', 'ok');
       scheduleCloudSave(900);
     });
     els.resetColumnsBtn.addEventListener('click', () => {
       state.detectedColumns = detectColumns(state.rows);
       state.columns = { ...state.detectedColumns };
+      reapplyDayMap();
       renderAll();
     });
     els.globalStatusFilter.addEventListener('change', event => {
@@ -5198,25 +6001,22 @@
 
   function setView(id, options = {}) {
     const nextId = validViewId(id);
+    const menu = document.getElementById('mobileNavToggle');
+    menu?.closest('.sidebar').classList.remove('menu-open');
+    menu?.setAttribute('aria-expanded', 'false');
     document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.id === nextId));
     document.querySelectorAll('.nav-button').forEach(button => button.classList.toggle('active', button.dataset.view === nextId));
-    els.statusToggle?.classList.toggle('active', ['lh-table', 'received', 'soc-lh'].includes(nextId));
 
     const active = document.querySelector(`.nav-button[data-view="${nextId}"] span`);
     document.getElementById('viewTitle').textContent = active ? active.textContent : 'Dashboard';
     setToolsOpen(['history', 'search'].includes(nextId));
     setMonitoringOpen(['received', 'assigned', 'soc-lh', 'on-hold'].includes(nextId));
-    setStatusOpen(['lh-table', 'received', 'soc-lh'].includes(nextId));
     if (els.emptyState) els.emptyState.classList.toggle('hidden', (state.stats?.total || 0) > 0);
     if (options.persist !== false) rememberViewId(nextId);
-    conference.render();
-    if (nextId === 'received') renderReceivedMonitor();
-    if (nextId === 'assigned') renderAssignedMonitor();
-    if (nextId === 'soc-lh') renderSocLhMonitor();
-    if (nextId === 'lh-table') renderLhTable();
-    if (nextId === 'route') renderRouteCalculator();
-    if (nextId === 'on-hold') renderOnHoldMonitor();
-    if (nextId === 'manager') refreshManagerSummaryNow();
+    if (!options.skipRender) {
+      const stats = state.stats || (state.stats = summarize());
+      renderActiveView(nextId, stats);
+    }
     refreshIcons();
   }
 
@@ -5231,27 +6031,16 @@
     setMonitoringOpen(shouldOpen);
   }
 
-  function toggleStatusMenu(force) {
-    const shouldOpen = typeof force === 'boolean' ? force : !els.statusMenu?.classList.contains('open');
-    setStatusOpen(shouldOpen);
-  }
-
   function setToolsOpen(open) {
-    els.toolsMenu?.classList.toggle('open', open);
-    els.toolsToggle?.classList.toggle('open', open);
-    els.toolsToggle?.setAttribute('aria-expanded', String(open));
+    els.toolsMenu.classList.toggle('open', open);
+    els.toolsToggle.classList.toggle('open', open);
+    els.toolsToggle.setAttribute('aria-expanded', String(open));
   }
 
   function setMonitoringOpen(open) {
-    els.monitorMenu?.classList.toggle('open', open);
-    els.monitorToggle?.classList.toggle('open', open);
-    els.monitorToggle?.setAttribute('aria-expanded', String(open));
-  }
-
-  function setStatusOpen(open) {
-    els.statusMenu?.classList.toggle('open', open);
-    els.statusToggle?.classList.toggle('open', open);
-    els.statusToggle?.setAttribute('aria-expanded', String(open));
+    els.monitorMenu.classList.toggle('open', open);
+    els.monitorToggle.classList.toggle('open', open);
+    els.monitorToggle.setAttribute('aria-expanded', String(open));
   }
 
   function refreshIcons() {
@@ -5265,13 +6054,19 @@
   }
 
 
-  function startApp() {
+  async function startApp() {
     if (appStarted) {
       setAuthUi(currentSession);
+      loadAvulsoRegistry();
+      await loadTrackingLocationRegistry();
+      renderAll();
+      loadCloudState({ silent: true });
       return;
     }
     appStarted = true;
     loadManualCepRegistry();
+    loadAvulsoRegistry();
+    await loadTrackingLocationRegistry();
     loadHistory();
     installCloudSaveExitGuard();
     try {
@@ -5293,26 +6088,14 @@
     bindAuthEvents();
     repairVisibleText();
     refreshIcons();
-    document.body.classList.toggle('cloud-mode', CLOUD_STATE_ENABLED);
     if (!supabaseClient) {
-      document.body.classList.remove('auth-checking');
-      document.body.classList.add('auth-locked');
-      setAuthMessage('Login Supabase indisponível. Verifique supabase-config.js e a conexão.', 'error');
+      setAuthUi(null);
+      setAuthMessage('Não foi possível carregar o login. Verifique a internet e recarregue.', 'error');
       return;
     }
-    try {
-      const { data, error } = await supabaseClient.auth.getSession();
-      if (error) console.warn('initAuth getSession', error);
-      await applySession(data?.session || null);
-      supabaseClient.auth.onAuthStateChange((_event, session) => {
-        if (session?.access_token !== currentSession?.access_token) applySession(session);
-      });
-    } catch (error) {
-      document.body.classList.remove('auth-checking');
-      document.body.classList.add('auth-locked');
-      setAuthMessage('Não foi possível validar a sessão. Recarregue a página.', 'error');
-      console.warn('initAuth', error);
-    }
+    supabaseClient.auth.onAuthStateChange((_event, session) => {
+      window.setTimeout(() => applySession(session), 0);
+    });
   }
 
   initAuth();
