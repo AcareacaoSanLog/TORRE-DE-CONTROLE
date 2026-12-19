@@ -805,6 +805,7 @@
       }
       setCloudStatus(`Rastreio cidades: ${number(rows.length)} linhas lidas. Atualizando o mapa...`, 'warn');
       const result = await importTrackingLocations(rows, file.name);
+      geoPanel?.update();
       renderAll();
       const unmatched = result.imported - result.matched;
       const completionMessage = `Rastreio cidades concluído: ${number(result.matched)} BRs no mapa desta expectativa.`;
@@ -1746,6 +1747,7 @@
   }
 
   function clearSessionData() {
+    geoPanel?.reset(true);
     sessionGeneration++;
     draftVersion = -1;
     window.clearTimeout(draftTimer);
@@ -2278,7 +2280,9 @@
     persistAvulsoRegistry();
     state.manualCepRegistry = mergeManualCepRegistries(payload.manualCepRegistry || {}, state.manualCepRegistry || {});
     persistManualCepRegistry();
+    const previousMap = state.trackingLocationRegistry;
     await restoreTrackingMap(payload);
+    if (previousMap !== state.trackingLocationRegistry) geoPanel?.update();
     if (options.applyToRows && state.rows.length) {
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
@@ -2343,8 +2347,11 @@
     persistManualCepRegistry();
     const scope = rows.length ? payload?.importedAt || payload?.savedAt || '' : '';
     state.importedAt = scope;
+    geoPanel?.clearRows();
+    geoPanel?.recallAreas();
     reapplyDayMap();
     await restoreTrackingMap(payload);
+    if (state.rows.some(row => row.__geoPoint?.token)) geoPanel?.update();
     state.treatmentRegistry = mergeTreatmentRegistries(
       buildTreatmentRegistryFromRows(rows),
       payload?.treatmentRegistry || {},
@@ -5030,6 +5037,12 @@
     navigator.clipboard?.writeText(text);
   }
 
+  const geoPanel = window.TxfGeo?.mount?.({
+    state, sharedCeps, raw, cepOf, trackingLocationKey, html, number,
+    owner: () => verifiedOwner && currentSession?.user?.id, store: draftStore,
+    client: supabaseClient, deadline: withCloudDeadline
+  });
+
   function renderActiveView(viewId, stats) {
     renderPriority(stats);
     switch (viewId) {
@@ -5064,6 +5077,7 @@
         if (viewId === 'cities') {
           renderManualCepRegistry();
           renderTrackingLocationStatus();
+          geoPanel?.refresh();
         }
         renderTables(stats);
         break;
@@ -5326,6 +5340,10 @@
     let repeated = 0;
     for (const group of sheets.values()) {
       const cols = detectColumns(group);
+      const headers = Object.keys(group[0]);
+      const lat = findLocationColumn(headers, ['latitude','lat']);
+      const lon = findLocationColumn(headers, ['longitude','lon','lng']);
+      const postal = findLocationColumn(headers, ['postal code','cep']);
       const sheet = clean(group[0].__sheet);
       const namedStatus = statusConfig[normalizeStatus(sheet)] && !['(vazio)', 'Other'].includes(normalizeStatus(sheet)) ? sheet : '';
       if (!cols.tracking || (!cols.status && !namedStatus)) {
@@ -5340,7 +5358,11 @@
           throw new Error(`A BR ${key} tem status divergentes no lote. Confira os arquivos; a expectativa anterior foi mantida`);
         }
         if (prior) repeated++;
-        const staged = prior || { ...row, tracking: key, status };
+        const staged = prior || { ...row, tracking: key, status, __geoPoint:null };
+        if (lat && lon && !staged.__geoPoint && window.TxfGeo) {
+          const code = clean(row[postal]).replace(/\D/g,'') || clean(row[cols.cep]).replace(/\D/g,'');
+          if (sharedCeps.has(code)) staged.__geoPoint = window.TxfGeo.point(code,row[lat],row[lon]);
+        }
         for (const type of ['city', 'bairro', 'cep', 'driver', 'driverId']) {
           const item = clean(row[cols[type]]);
           if (item && !staged[type]) staged[type] = item;
@@ -5402,6 +5424,7 @@
       state.currentFilter = null;
       if (els.modal?.open) els.modal.close();
       if (els.modalRows) els.modalRows.textContent = '';
+      geoPanel?.clearRows();
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       resetScanResult();
@@ -5411,6 +5434,7 @@
       state.routeCity = '';
       state.routeSelectionTouched = false;
       ensureRowIds();
+      geoPanel?.rememberAreas();
       clearFilters();
       state.headers = detectHeaders(allRows);
       state.detectedColumns = detectColumns(allRows);
@@ -5419,6 +5443,7 @@
       }
       state.columns = { ...state.detectedColumns };
       reapplyDayMap();
+      geoPanel?.update();
       setCloudStatus('Importação: aplicando tratativas locais...', 'warn');
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
@@ -6318,6 +6343,7 @@
 
 
   async function startApp() {
+    geoPanel?.start();
     if (appStarted) {
       setAuthUi(currentSession);
       loadAvulsoRegistry();

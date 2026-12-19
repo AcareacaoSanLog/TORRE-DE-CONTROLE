@@ -2616,3 +2616,15 @@ td {
     grid-template-columns: 1fr;
   }
 }
+
+#geoPanel { margin: 14px 0; min-width: 0; }
+#geoPanel .panel-head, #geoPanel .avulso-actions { flex-wrap: wrap; }
+#geoPanel .table-wrap { max-height: 360px; overflow: auto; }
+#geoPanel td:nth-child(5), #geoPanel td:nth-child(6) { color: #ffce70; }
+#geoPanel button:disabled { opacity: .5; cursor: default; }
+.geo-controls, .geo-paging { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+.geo-controls { margin-bottom:10px; align-items:end; }
+.geo-controls label { display:grid; gap:5px; flex:1 1 210px; min-width:0; font-size:12px; }
+.geo-controls input, .geo-controls select { width:100%; min-width:0; }
+.geo-controls span { padding-bottom:8px; }
+.geo-paging { justify-content:flex-end; }

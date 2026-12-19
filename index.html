@@ -6,7 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' https://ionlbxgwaqyracpztoiv.supabase.co wss://ionlbxgwaqyracpztoiv.supabase.co; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>TORRE DE CONTROLE TXF</title>
-  <link rel="stylesheet" href="styles.css?v=avulsos-limpar-todos-20261210">
+  <link rel="stylesheet" href="styles.css?v=geo-139-1">
 </head>
 <body class="auth-locked auth-checking">
   <section class="auth-screen" id="authScreen">
@@ -631,6 +631,33 @@
           <p class="muted" id="trackingLocationMessage" aria-live="polite">Importe a planilha auxiliar para preencher cidade e bairro pela BR.</p>
         </section>
 
+        <section class="panel" id="geoPanel">
+          <div class="panel-head">
+            <div>
+              <h3>CEPs compartilhados</h3>
+              <small id="geoBase">Consultando referências…</small>
+              <progress id="geoProgress" max="139" value="0" aria-label="CEPs com referências" style="display:block;width:100%;accent-color:#10cfbc"></progress>
+              <small id="geoSync" role="status"></small>
+            </div>
+            <div class="avulso-actions">
+              <input id="geoFile" type="file" accept=".json" hidden>
+              <button type="button" class="text-button" id="geoLoad"><i data-lucide="folder-open"></i>Carregar referência</button>
+              <button type="button" class="text-button" id="geoLearn"><i data-lucide="refresh-cw"></i>Sincronizar</button>
+            </div>
+          </div>
+          <p class="muted" id="geoMessage" role="status"></p>
+          <div class="geo-controls">
+            <label>Conferência<select id="geoFilter"><option value="all">Todas as BRs</option><option value="guess">Com sugestão</option><option value="direct">Bairro informado</option><option value="conflict">Revisar divergências</option><option value="missing">Sem consenso</option><option value="invalid">Sem coordenadas válidas</option></select></label>
+            <label>Buscar<input type="search" id="geoSearch" placeholder="BR, CEP, cidade, distrito ou bairro"></label>
+            <span id="geoTotal" class="muted"></span>
+          </div>
+          <div class="table-wrap"><table><thead><tr><th>BR</th><th>CEP</th><th>Município</th><th>Bairro informado</th><th>Distrito sugerido</th><th>Bairro sugerido</th><th>Referências</th></tr></thead><tbody id="geoRows"></tbody></table></div>
+          <div class="geo-paging">
+            <small id="geoPage"></small>
+            <button type="button" id="geoPrev" class="mini-button" aria-label="Página anterior" title="Página anterior"><i data-lucide="chevron-left"></i></button>
+            <button type="button" id="geoNext" class="mini-button" aria-label="Próxima página" title="Próxima página"><i data-lucide="chevron-right"></i></button>
+          </div>
+        </section>
         <div class="grid-2">
           <section class="panel">
             <div class="panel-head">
@@ -754,6 +781,7 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="app.js?v=estabilidade-20261219-2"></script>
+  <script src="geo.js?v=geo-incremental-2"></script>
+  <script src="app.js?v=geo-incremental-2"></script>
 </body>
 </html>
