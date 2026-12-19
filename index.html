@@ -646,8 +646,9 @@
             </div>
           </div>
           <p class="muted" id="geoMessage" role="status"></p>
+          <p class="muted" id="geoFine" role="status"></p>
           <div class="geo-controls">
-            <label>Conferência<select id="geoFilter"><option value="all">Todas as BRs</option><option value="guess">Com sugestão</option><option value="direct">Bairro informado</option><option value="conflict">Revisar divergências</option><option value="missing">Sem consenso</option><option value="invalid">Sem coordenadas válidas</option></select></label>
+            <label>Conferência<select id="geoFilter"><option value="all">Todas as BRs</option><option value="guess">Com sugestão</option><option value="direct">Bairro informado</option><option value="conflict">Revisar divergências</option><option value="fine">Consenso em 80 m</option><option value="high">Alta confiança (95% ou mais)</option><option value="check">Conferir (85% a 94%)</option><option value="review">Revisar (70% a 84%)</option><option value="pending">Divergências sem predominância</option><option value="missing">Sem consenso</option><option value="invalid">Sem coordenadas válidas</option></select></label>
             <label>Buscar<input type="search" id="geoSearch" placeholder="BR, CEP, cidade, distrito ou bairro"></label>
             <span id="geoTotal" class="muted"></span>
           </div>
@@ -781,7 +782,7 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0" crossorigin="anonymous" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5"></script>
   <script src="cep-map.js?v=cep-atualizado-2-0-20260702"></script>
-  <script src="geo.js?v=geo-nuvem-160-1"></script>
-  <script src="app.js?v=geo-nuvem-160-1"></script>
+  <script src="geo.js?v=geo-nuvem-80-1"></script>
+  <script src="app.js?v=geo-nuvem-80-1"></script>
 </body>
 </html>

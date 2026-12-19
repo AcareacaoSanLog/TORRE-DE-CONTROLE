@@ -28,6 +28,7 @@
     if (!(y >= -19 && y <= -16 && x >= -41.5 && x <= -38)) return null;
     const p={ cell: [cep,Math.floor(y*111195/160),Math.floor(x*106000/160)].join(':'),
       id: y.toFixed(5) + ',' + x.toFixed(5) };
+    p.quadrant=(Math.floor(y*111195/80)&1)*2+(Math.floor(x*106000/80)&1);
     p.token=tokenOf(p);
     return p;
   }
@@ -86,6 +87,36 @@
       evidencia:'s:' + (d?.[1]||0) + ':' + (b?.[1]||0)
     }));
   }
+  // Compare aliases only in the model. Keep the imported and synced labels intact.
+  function canonical(text,city) {
+    const key=norm(text).replace(/^BAIRRO (?:D[AO] )?/, '')
+      .replace(/^JD /,'JARDIM ').replace(/^RES /,'RESIDENCIAL ')
+      .replace(/^STO /,'SANTO ').replace(/^STA /,'SANTA ')
+      .replace(/([A-Z])0?(\d+)$/, '$1 $2')
+      .replace(/ (I|II|III|IV|V)$/,(_,n)=>' '+['','I','II','III','IV','V'].indexOf(n))
+      .replace(/ 0+(\d+)$/, ' $1');
+    const place=norm(city);
+    if(place==='PRADO' && key==='SAO BRAZ') return 'SAO BRAS';
+    if(place==='TEIXEIRA DE FREITAS' && key==='ESTANCIA BIQUINE') return 'ESTANCIA BIQUINI';
+    if(place==='MUCURI' && key==='ITABATAN') return 'ITABATA';
+    return key;
+  }
+  function consensus(tags) {
+    // A disputed point counts once in the denominator and supports neither side.
+    const votes=new Map();
+    for(const label of tags.values()) {
+      if(label.minimum>label.points.size) return null;
+      for(const point of label.points) votes.set(point,votes.has(point)?null:label);
+    }
+    const counts=new Map();
+    for(const label of votes.values()) if(label) counts.set(label,(counts.get(label)||0)+1);
+    for(const [label,count] of counts) {
+      const percent=Math.floor(100*count/votes.size);
+      if(count>=3 && percent>=70) return {text:label.text,count,total:votes.size,percent,
+        tier:percent>=95?'high':percent>=85?'check':'review'};
+    }
+    return null;
+  }
   function ledger(shared) {
     const entries=new Map();
     function add({area,municipio,distrito,bairro,evidencia}) {
@@ -110,7 +141,7 @@
       return records;
     }
     function model() {
-      const areas=new Map(),cells={},conflicts=new Set(),covered=new Set();
+      const areas=new Map(),cells={},conflicts=new Set(),covered=new Set(),ratings=new Map(),disputed=new Map();
       for (const e of entries.values()) {
         const {area,municipio,distrito,bairro}=e.fields;
         if (!areas.has(area)) areas.set(area,[new Map(),new Map(),new Map()]);
@@ -124,15 +155,21 @@
         }
         [municipio,distrito,bairro].forEach((text,i)=>{
           if (!text) return;
-          const k=norm(text), tags=fields[i];
+          const k=i ? canonical(text,municipio) : norm(text), tags=fields[i];
           if (!tags.has(k)) tags.set(k,{text,points:new Set(),minimum:0});
           const label=tags.get(k);
+          if(norm(text)===k) label.text=text;
           // A base antiga não contém IDs: nunca somar seu total aos mesmos pontos.
           label.minimum=Math.max(label.minimum,seed[i]);
           for (const p of e.points) label.points.add(p);
         });
       }
       for(const [area,fields] of areas) {
+        if(fields.some(tags=>tags.size>1)) disputed.set(area,fields.map(tags=>tags.size>1));
+        if(fields[0].size===1 && fields[1].size<=1 && fields[2].size>1) {
+          const rating=consensus(fields[2]);
+          if(rating) ratings.set(area,{...rating,city:fields[0].keys().next().value,district:fields[1].keys().next().value});
+        }
         const result=fields.map((tags,i)=>{
           if (tags.size>1) conflicts.add(area);
           let winner=null;
@@ -147,11 +184,60 @@
         });
         if(result[0] && (result[1]||result[2])) cells[area]=result;
       }
-      return {cells,conflicts,covered};
+      return {cells,conflicts,covered,ratings,disputed};
     }
     return {entries,add,diff,model};
   }
 
+  function observation(p,x,area=p.cell) {
+    if(!x?.city || !x?.bairro || !/^[\p{L} .'-]{2,64}$/u.test(x.city)) return;
+    const [d,b]=split(x.city,x.bairro);
+    const safe=b && /^[\p{L}0-9 .'-]{2,48}$/u.test(b) && !/\d{4}|^BR\d/i.test(b) ? b : '';
+    if(d || safe) return {area,municipio:x.city,distrito:d,bairro:safe,evidencia:'p:'+p.token};
+  }
+  const quadrant=q=>Number.isInteger(q) && q>=0 && q<4 ? q : undefined;
+  // Old 160 m evidence never implies a quadrant. Only an original ZIP can teach one.
+  function fineGrid(base,history) {
+    const groups=new Map();
+    function register(parent,key) {
+      if(!groups.has(parent)) groups.set(parent,new Set());
+      groups.get(parent).add(key);
+    }
+    for(const {fields:{area}} of history.entries.values()) {
+      const parent=area.slice(0,-2);
+      if(base?.conflicts.has(parent)) register(parent,area);
+    }
+    function add(p) {
+      if(!base?.conflicts.has(p?.cell)) return;
+      const key=quadrant(p.quadrant)===undefined ? null : p.cell+':'+p.quadrant;
+      register(p.cell,key);
+      return key;
+    }
+    function evaluate() {
+      const model=history.model(),hits=new Map();
+      let complete=0,partial=0,mixed=0,insufficient=0;
+      for(const [parent,keys] of groups) {
+        if(keys.size===1 && keys.has(null)) continue;
+        const fields=base.disputed.get(parent);
+        let ok=0,conflict=false;
+        for(const key of keys) {
+          if(!key) continue;
+          const cell=model.cells[key];
+          if(model.conflicts.has(key)) { conflict=true; continue; }
+          if(!cell || fields.some((needed,i)=>needed && !cell[i])) continue;
+          hits.set(key,cell);
+          ok++;
+        }
+        if(ok===keys.size && ok>=2 && fields.some((needed,i)=>needed &&
+          new Set([...keys].map(k=>canonical(hits.get(k)[i][0],hits.get(k)[0][0]))).size>1)) complete++;
+        else if(ok) partial++;
+        if(conflict) mixed++;
+        else if(ok<keys.size) insufficient++;
+      }
+      return {hits,complete,partial,mixed,insufficient};
+    }
+    return {add,evaluate};
+  }
   function mount({state,sharedCeps,raw,cepOf,trackingLocationKey,html,number,owner,store,client,deadline}) {
     const el = name => document.getElementById('geo'+name);
     if (!el('Panel')) return;
@@ -169,64 +255,74 @@
         const row=source[i],p=row.__geoPoint;
         if(!p?.token || !sharedCeps.has(p.cell.slice(0,8))) continue;
         const x=registry[trackingLocationKey(row.tracking)];
-        if(!x?.city || !x?.bairro || !/^[\p{L} .'-]{2,64}$/u.test(x.city)) continue;
-        const [d,b]=split(x.city,x.bairro);
-        const safe=b && /^[\p{L}0-9 .'-]{2,48}$/u.test(b) && !/\d{4}|^BR\d/i.test(b) ? b : '';
-        if(!d && !safe) continue;
-        s.local.add({area:p.cell,municipio:x.city,distrito:d,bairro:safe,evidencia:'p:'+p.token});
+        const record=observation(p,x);
+        if(record) s.local.add(record);
       }
     }
     async function persist(s) {
       if(!active(s)) return;
       base=s.local.model();
+      // Recheck after remote merges: another station can reveal a new conflict.
+      for(const row of state.rows) {
+        const p=row.__geoPoint;
+        if(!p?.token || quadrant(p.quadrant)===undefined || !base.conflicts.has(p.cell)) continue;
+        const record=observation(p,state.trackingLocationRegistry[trackingLocationKey(row.tracking)],p.cell+':'+p.quadrant);
+        if(record) s.fine.local.add(record);
+      }
       if (document.querySelector('#cities.active')) refresh();
       try {
-        await store(s.key,'put',s.local.diff());
+        await Promise.all([s,s.fine].map(layer=>store(layer.key,'put',layer.local.diff())));
         s.failedLocal=false;
       } catch { s.failedLocal=true; }
     }
-    async function cloud(s) {
-      if (!active(s) || s.running) return;
-      s.running=true;
-      try {
-        status(s,'Sincronizando referências…');
+    async function syncLayer(s,layer) {
         // Releitura com sobreposição para inserções concorrentes; a carga inicial é completa.
-        let cursor=Math.max(0,s.cursor-500), changed=false;
+        let cursor=Math.max(0,layer.cursor-500), changed=false;
         while(active(s)) {
-          const {data,error}=await deadline(signal=>client.from(table)
+          const {data,error}=await deadline(signal=>client.from(layer.table)
             .select('id,area,municipio,distrito,bairro,evidencia').gt('id',cursor)
             .order('id').limit(500).abortSignal(signal));
           if(error) throw error;
           if(!active(s)) return;
           if(!data.length) break;
           for(const record of data) {
-            s.remote.add(record);
-            s.local.add(record);
-            if(record.id>s.cursor) changed=true;
+            layer.remote.add(record);
+            layer.local.add(record);
+            if(record.id>layer.cursor) changed=true;
           }
           const last=Number(data[data.length-1].id);
           if(last<=cursor) throw Error('Paginação inválida');
           cursor=last;
         }
         if(!active(s)) return;
-        if(changed) { await persist(s); s.cursor=cursor; }
-        const changes=s.local.diff(s.remote);
+        if(changed) { await persist(s); layer.cursor=cursor; }
+        const changes=layer.local.diff(layer.remote);
         for(let i=0;i<changes.length;i+=200) {
           if(!active(s)) return;
           const part=changes.slice(i,i+200);
           status(s,'Sincronizando '+number(i)+' de '+number(changes.length)+' registros…');
-          const {error}=await deadline(signal=>client.from(table).upsert(part,{
+          const {error}=await deadline(signal=>client.from(layer.table).upsert(part,{
             onConflict:'area,municipio,distrito,bairro,evidencia',ignoreDuplicates:true
           }).abortSignal(signal));
           if(error) throw error;
-          part.forEach(s.remote.add);
+          part.forEach(layer.remote.add);
         }
+    }
+    async function cloud(s) {
+      if (!active(s) || s.running) return;
+      s.running=true;
+      try {
+        status(s,'Sincronizando referências…');
+        await syncLayer(s,s);
+        if(!active(s)) return;
+        await syncLayer(s,s.fine);
+        if(!active(s)) return;
         s.retry=0;
         status(s,s.failedLocal?'Nuvem sincronizada. Cache local indisponível.':'Referências sincronizadas.');
       } catch(error) {
         if(!active(s)) return;
         status(s,(s.failedLocal?'Sem cópia local. Não feche a aba. ':'Sincronização pendente. ')+
-          (/PGRST205|42P01/.test(error?.code)?'Execute o SQL geográfico no Supabase.':'Tente sincronizar novamente.'));
+          (/PGRST205|42P01/.test(error?.code)?'Confira as tabelas de 160 m e 80 m no Supabase.':'Tente sincronizar novamente.'));
         if(s.retry<3) s.timer=setTimeout(()=>cloud(s),[5000,15000,60000][s.retry++]);
       } finally {
         s.running=false;
@@ -238,14 +334,16 @@
       if(account===owner() && session) return session;
       reset();
       account=owner();
-      const s=session={key:'geo-ledger-v1:'+account,local:ledger(sharedCeps),remote:ledger(sharedCeps),cursor:0,retry:0};
+      const layer=(table,key)=>({table,key:key+account,local:ledger(sharedCeps),remote:ledger(sharedCeps),cursor:0});
+      const s=session={...layer(table,'geo-ledger-v1:'),fine:layer(table+'_80','geo-ledger-80-v1:'),retry:0};
       const legacy='geo-160-v1:'+account;
       s.queue=(async()=>{
         try {
-          const [previous,saved]=await Promise.all([store(legacy,'get'),store(s.key,'get')]);
+          const [previous,saved,fine]=await Promise.all([store(legacy,'get'),store(s.key,'get'),store(s.fine.key,'get')]);
           if(!active(s)) return;
           if(valid(previous)) seedRecords(previous).forEach(s.local.add);
           if(Array.isArray(saved)) saved.forEach(s.local.add);
+          if(Array.isArray(fine)) fine.forEach(s.fine.local.add);
         } catch { s.failedLocal=true; }
         if(!active(s)) return;
         await persist(s);
@@ -280,7 +378,7 @@
         const cells = {};
         for (const row of state.rows) {
           if (row.__geoPoint && /^txf-\d+-\d+-[a-z0-9]+$/.test(row.__txfRowId)) {
-            cells[row.__txfRowId] = [row.__geoPoint.cell,row.__geoPoint.token];
+            cells[row.__txfRowId] = [row.__geoPoint.cell,row.__geoPoint.token,row.__geoPoint.quadrant];
           }
         }
         sessionStorage.setItem(sessionKey, JSON.stringify({owner:owner(),at:state.importedAt,cells}));
@@ -294,10 +392,11 @@
       } catch {}
       for (const row of state.rows) {
         const item=local?.[row.__txfRowId];
-        const [cached,token]=Array.isArray(item)?item:[item];
+        const [cached,token,q]=Array.isArray(item)?item:[item];
         const cep=cepOf(row);
         const cell=areaCode(row.geo160,cep) || areaCode(cached,cep);
-        row.__geoPoint=cell ? {cell,token:cached===cell ? token : undefined} : null;
+        row.__geoPoint=cell ? {cell,token:cached===cell?token:undefined,
+          quadrant:quadrant(row.geo80) ?? (cached===cell?quadrant(q):undefined)} : null;
       }
     }
     const valid = data => {
@@ -312,6 +411,7 @@
     function clearRows() {
       revision++;
       rows = []; filtered = []; page = 0;
+      el('Fine').textContent='';
       el('Rows').textContent = el('Message').textContent = el('Total').textContent = el('Page').textContent = '';
       el('Search').value = '';
       el('Filter').value = 'all';
@@ -333,8 +433,12 @@
       const result = filtered.slice(start,start+50);
       el('Rows').innerHTML = result.map(r => {
         const g = r.guess;
-        const evidence = r.conflict ? 'Revisar divergência' : g ? number(g.count)+' pontos' : r.label ? 'Informado' : r.point ? 'Sem consenso' : 'Sem coordenadas';
-        return '<tr>'+[r.br,r.cep.slice(0,5)+'-'+r.cep.slice(5),r.city || g?.city,r.label,g?.district,g?.bairro,evidence]
+        const fine=el('Filter').value==='fine' && r.fine;
+        const score=r.rating;
+        const evidence = fine ? '80 m · '+fine.count+' pontos' : score ? ({high:'Alta confiança',check:'Conferir',review:'Revisar'}[score.tier]+
+          ' · '+score.percent+'% ('+score.count+'/'+score.total+' pontos)') :
+          r.conflict ? 'Revisar divergência' : g ? number(g.count)+' pontos' : r.label ? 'Informado' : r.point ? 'Sem consenso' : 'Sem coordenadas';
+        return '<tr>'+[r.br,r.cep.slice(0,5)+'-'+r.cep.slice(5),r.city || g?.city || fine?.city,r.label,fine?fine.district:g?.district,fine?fine.bairro:score?.text || g?.bairro,evidence]
           .map(v=>'<td>'+html(v || '–')+'</td>').join('')+'</tr>';
       }).join('') || '<tr><td colspan="7">Nenhuma BR nesta seleção.</td></tr>';
       el('Page').textContent = number(filtered.length)+' BRs · Página '+(page+1)+' de '+Math.max(1,Math.ceil(filtered.length/50));
@@ -343,7 +447,8 @@
     }
     function filter() {
       const kind = el('Filter').value, q = norm(el('Search').value).replaceAll(' ','');
-      filtered = rows.filter(r => (kind==='all' || (kind==='direct' ? r.label : r.kind===kind)) && r.search.includes(q));
+      filtered = rows.filter(r => (kind==='all' || (kind==='direct' ? r.label : kind==='guess' ? r.guess || r.rating :
+        kind==='fine' ? r.fine : kind==='pending' ? r.conflict && !r.rating : r.kind===kind || r.rating?.tier===kind)) && r.search.includes(q));
       page=0;
       draw();
     }
@@ -358,6 +463,7 @@
       const next = [];
       let guesses=0, points=0;
       const model=base?.cells || {};
+      const grid=fineGrid(base,session.fine.local);
       for (let i=0;i<state.rows.length;i++) {
         if (i && i%1500===0) {
           await new Promise(resolve=>setTimeout(resolve,0));
@@ -372,15 +478,34 @@
           city:clean(xpt?.city)||clean(raw(row,'city')),label:clean(xpt?.bairro)||clean(raw(row,'bairro')) };
         if (r.point) points++;
         r.conflict=base?.conflicts.has(r.point?.cell);
+        if(r.conflict) r.key80=grid.add(r.point);
         r.guess = suggest(model,r);
-        if (r.guess) guesses++;
+        r.rating=base?.ratings.get(r.point?.cell);
+        if(r.rating) {
+          const district=split(r.city,r.label)[0];
+          if((r.city && norm(r.city)!==r.rating.city) || (district && canonical(district,r.city)!==r.rating.district)) r.rating=null;
+        }
+        if (r.guess || r.rating) guesses++;
         r.kind = r.conflict ? 'conflict' : r.guess ? 'guess' : r.label ? 'direct' : r.point ? 'missing' : 'invalid';
-        r.search = norm([br,cep,r.city,r.label,r.guess?.city,r.guess?.district,r.guess?.bairro].join(' ')).replaceAll(' ','');
+        r.search = norm([br,cep,r.city,r.label,r.guess?.city,r.guess?.district,r.guess?.bairro,r.rating?.text].join(' ')).replaceAll(' ','');
         next.push(r);
       }
+      const result=grid.evaluate();
+      for(const r of next) {
+        const cell=result.hits.get(r.key80);
+        if(!cell || (r.city && norm(r.city)!==norm(cell[0][0]))) continue;
+        const district=split(r.city,r.label)[0];
+        if(district && cell[1] && norm(district)!==norm(cell[1][0])) continue;
+        r.fine={city:cell[0][0],district:cell[1]?.[0],bairro:cell[2]?.[0],
+          count:Math.min(cell[1]?.[1]||Infinity,cell[2]?.[1]||Infinity)};
+      }
+      el('Fine').textContent = result.hits.size || result.mixed || result.insufficient ?
+        'Histórico de 80 m · '+result.complete+' áreas resolvidas · '+result.partial+' parciais · '+result.hits.size+' subdivisões com consenso' :
+        base?.conflicts.size ? 'Sem dados de 80 m. Importe o ZIP original e o rastreio com bairros.' : '';
       rows=next;
       el('Base').textContent = number(cells.length)+' áreas · '+mapped+' de '+sharedCeps.size+
-        ' CEPs com referência · '+(sharedCeps.size-mapped)+' pendentes · '+number(base?.conflicts.size || 0)+' áreas divergentes';
+        ' CEPs com referência · '+(sharedCeps.size-mapped)+' pendentes · '+number(base?.conflicts.size || 0)+' áreas divergentes ('+
+        number(base?.ratings.size || 0)+' com bairro predominante)';
       el('Progress').value=mapped;
       el('Total').textContent = number(guesses)+' com sugestão · '+number(points)+' com área identificada · '+number(rows.length)+' BRs';
       el('Message').textContent = notice || (rows.length && !points ?
@@ -413,5 +538,5 @@
     el('Next').onclick=()=>{if((page+1)*50<filtered.length){page++;draw();}};
     return {reset,clearRows,refresh,rememberAreas,recallAreas,start,update};
   }
-  window.TxfGeo = { point, areaCode, split, train, suggest, norm, mount, ledger, seedRecords };
+  window.TxfGeo = { point, areaCode, split, train, suggest, norm, mount, ledger, seedRecords, fineGrid, quadrant };
 })();

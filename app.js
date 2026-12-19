@@ -1941,6 +1941,7 @@
         status: statusOf(row),
         cep,
         geo160: window.TxfGeo?.areaCode(row.__geoPoint?.cell, cep),
+        geo80: sharedCeps.has(cep) ? window.TxfGeo?.quadrant(row.__geoPoint?.quadrant) : undefined,
         city: raw(row, 'city'),
         bairro: raw(row, 'bairro'),
         driverId: value(row, 'driverId'),
