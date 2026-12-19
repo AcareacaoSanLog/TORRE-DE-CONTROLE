@@ -31,6 +31,14 @@
     p.token=tokenOf(p);
     return p;
   }
+  // Only the grid cell can travel with a package. Point IDs and learning tokens stay local.
+  function areaCode(cell,cep) {
+    if(typeof cell!=='string' || !/^(?:\d{8})?:-\d{5}:-\d{5}$/.test(cell)) return undefined;
+    const [prefix,y,x]=cell.split(':');
+    if(prefix!==cep || +y<Math.floor(-19*111195/160) || +y>Math.floor(-16*111195/160) ||
+        +x<Math.floor(-41.5*106000/160) || +x>Math.floor(-38*106000/160)) return undefined;
+    return cell;
+  }
   // Different BRs at one coordinate count once. Never add today's counts to yesterday's.
   function train(rows) {
     const groups = new Map();
@@ -276,18 +284,21 @@
           }
         }
         sessionStorage.setItem(sessionKey, JSON.stringify({owner:owner(),at:state.importedAt,cells}));
-      } catch { console.warn('Áreas disponíveis somente até recarregar a aba.'); }
+      } catch { console.warn('Cache de áreas indisponível. Aguarde a confirmação da nuvem.'); }
     }
     function recallAreas() {
+      let local=null;
       try {
         const saved=JSON.parse(sessionStorage.getItem(sessionKey)||'null');
-        if (!saved || saved.owner!==owner() || saved.at!==state.importedAt) return;
-        for (const row of state.rows) {
-          const item=saved.cells[row.__txfRowId];
-          const [cell,token]=Array.isArray(item)?item:[item];
-          if (cell && cell.startsWith(cepOf(row)+':')) row.__geoPoint={cell,token};
-        }
+        if (saved && saved.owner===owner() && saved.at===state.importedAt) local=saved.cells;
       } catch {}
+      for (const row of state.rows) {
+        const item=local?.[row.__txfRowId];
+        const [cached,token]=Array.isArray(item)?item:[item];
+        const cep=cepOf(row);
+        const cell=areaCode(row.geo160,cep) || areaCode(cached,cep);
+        row.__geoPoint=cell ? {cell,token:cached===cell ? token : undefined} : null;
+      }
     }
     const valid = data => {
       if (data?.format !== 'txf-geo-160-v1' || !/^\d{4}-\d{2}-\d{2}$/.test(data.date) || !data.cells) return false;
@@ -344,9 +355,6 @@
       if (!active()) return;
       const cells = [...(base?.covered || [])];
       const mapped=new Set(cells.map(k=>k.slice(0,8))).size;
-      el('Base').textContent = number(cells.length)+' áreas · '+mapped+' de '+sharedCeps.size+
-        ' CEPs com referência · '+(sharedCeps.size-mapped)+' pendentes · '+number(base?.conflicts.size || 0)+' áreas divergentes';
-      el('Progress').value=mapped;
       const next = [];
       let guesses=0, points=0;
       const model=base?.cells || {};
@@ -371,9 +379,12 @@
         next.push(r);
       }
       rows=next;
-      el('Total').textContent = number(guesses)+' com sugestão · '+number(points)+' com coordenadas · '+number(rows.length)+' BRs';
+      el('Base').textContent = number(cells.length)+' áreas · '+mapped+' de '+sharedCeps.size+
+        ' CEPs com referência · '+(sharedCeps.size-mapped)+' pendentes · '+number(base?.conflicts.size || 0)+' áreas divergentes';
+      el('Progress').value=mapped;
+      el('Total').textContent = number(guesses)+' com sugestão · '+number(points)+' com área identificada · '+number(rows.length)+' BRs';
       el('Message').textContent = notice || (rows.length && !points ?
-        'Sem coordenadas locais. Importe o ZIP original da expectativa para conferir as áreas.' :
+        'Esta expectativa não tem áreas salvas. Importe o ZIP com latitude e longitude e aguarde a confirmação da nuvem.' :
         'Estimativas para conferência. Não alteram endereços, rotas ou indicadores.');
       filter();
     }
@@ -402,5 +413,5 @@
     el('Next').onclick=()=>{if((page+1)*50<filtered.length){page++;draw();}};
     return {reset,clearRows,refresh,rememberAreas,recallAreas,start,update};
   }
-  window.TxfGeo = { point, split, train, suggest, norm, mount, ledger, seedRecords };
+  window.TxfGeo = { point, areaCode, split, train, suggest, norm, mount, ledger, seedRecords };
 })();

@@ -1935,10 +1935,12 @@
     return source.map(row => {
       const key = trackingKey(value(row, 'tracking'));
       const treatmentRecord = key ? state.treatmentRegistry[key] : null;
+      const cep = cepOf(row);
       return {
         tracking: value(row, 'tracking'),
         status: statusOf(row),
-        cep: cepOf(row),
+        cep,
+        geo160: window.TxfGeo?.areaCode(row.__geoPoint?.cell, cep),
         city: raw(row, 'city'),
         bairro: raw(row, 'bairro'),
         driverId: value(row, 'driverId'),
@@ -3265,8 +3267,12 @@
   }
 
   function cepOf(row) {
-    const digits = clean(raw(row, 'cep')).replace(/\D/g, '');
-    return digits && !/^0+$/.test(digits) ? digits.padStart(8, '0').slice(-8) : '';
+    return packageCep(raw(row, 'cep'));
+  }
+
+  function packageCep(value) {
+    const code = normalizeCepDigits(value);
+    return code === '00000000' ? '' : code;
   }
 
   // As linhas originais ficam intactas; trocar mapa ou cadastro invalida o resultado.
@@ -5359,13 +5365,13 @@
         }
         if (prior) repeated++;
         const staged = prior || { ...row, tracking: key, status, __geoPoint:null };
-        if (lat && lon && !staged.__geoPoint && window.TxfGeo) {
-          const code = clean(row[postal]).replace(/\D/g,'') || clean(row[cols.cep]).replace(/\D/g,'');
-          if (sharedCeps.has(code)) staged.__geoPoint = window.TxfGeo.point(code,row[lat],row[lon]);
-        }
         for (const type of ['city', 'bairro', 'cep', 'driver', 'driverId']) {
           const item = clean(row[cols[type]]);
           if (item && !staged[type]) staged[type] = item;
+        }
+        if (lat && lon && !staged.__geoPoint && window.TxfGeo) {
+          if (!packageCep(staged.cep) && postal) staged.cep=clean(row[postal]);
+          staged.__geoPoint=window.TxfGeo.point(packageCep(staged.cep),row[lat],row[lon]);
         }
         if (!prior) unique.set(key, staged);
       }
