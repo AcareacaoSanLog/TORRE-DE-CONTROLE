@@ -1,5 +1,23 @@
 (function () {
   const cepMap = window.TXF_CEP_MAP || {};
+  // CEPs com mais de uma localidade na conferência de 19/12/2026.
+  const sharedCeps = new Set(`
+    45834000 45836000 45839000 45900000 45908000 45909000 45910000 45920000 45923000 45925000
+    45928000 45930000 45936000 45940000 45950000 45955000 45960000 45965000 45968000 45970000
+    45972000 45980000 45983000 45985001 45985090 45985130 45985142 45985192 45985200 45985324
+    45985396 45985398 45985410 45985709 45985711 45986000 45986044 45987000 45987002 45987010
+    45987014 45987024 45987100 45987324 45987476 45987554 45987558 45987560 45987566 45987570
+    45987578 45987624 45987632 45988142 45988478 45988502 45988594 45989052 45989124 45989142
+    45989144 45989146 45989148 45989149 45989170 45989176 45989234 45989244 45989446 45989479
+    45990000 45990102 45990280 45990289 45990307 45990678 45991000 45991002 45991010 45991038
+    45992000 45992006 45992021 45992057 45992144 45992147 45992249 45992378 45992384 45992426
+    45992432 45992538 45992554 45992562 45992586 45992590 45992634 45992690 45992694 45993036
+    45993060 45993081 45993162 45993171 45993173 45993225 45993234 45993261 45993286 45993292
+    45993350 45993383 45993413 45993419 45993434 45993437 45993440 45993464 45993465 45993469
+    45994000 45994093 45994158 45994160 45994162 45994170 45994200 45994226 45994228 45994238
+    45994240 45994369 45994375 45994667 45994710 45994770 45994850 45998000 45999000
+  `.trim().split(/\s+/));
+  let locations = new WeakMap();
   let driverDb = { byId: {}, byName: {} };
   let directoryOwner = '';
   let authRevision = 0;
@@ -19,6 +37,13 @@
   let cloudLoadInProgress = false;
   let localEditVersion = 0;
   let lastCloudSavedVersion = 0;
+  let lastRemoteRevision = '';
+  let sessionGeneration = 0;
+  let draftTimer = null;
+  let draftWarning = '';
+  let draftVersion = -1;
+  let importDuration = '';
+  const draftKey = 'txf-pending-tab-v1';
   let importInProgress = false;
   let scanReport = null;
   let scanJsonDraft = null;
@@ -336,6 +361,7 @@
   }
 
   function repairText(value) {
+    if (!/[?ÃƒÃ‚ï¿½]/.test(value)) return value;
     const commonFixed = value
       .replaceAll('Cr?tico', 'Crítico')
       .replaceAll('ocorr?ncias', 'ocorrências')
@@ -462,7 +488,12 @@
   }
 
   function persistHistory() {
-    sessionStorage.setItem(HISTORY_KEY, JSON.stringify(state.history.slice(0, HISTORY_LIMIT)));
+    try {
+      sessionStorage.setItem(HISTORY_KEY, JSON.stringify(state.history.slice(0, HISTORY_LIMIT)));
+    } catch {
+      try { sessionStorage.removeItem(HISTORY_KEY); } catch {}
+      console.warn('Histórico mantido em memória: armazenamento local indisponível.');
+    }
   }
 
   function normalizeCepDigits(value) {
@@ -493,7 +524,8 @@
   }
 
   function persistManualCepRegistry() {
-    localStorage.setItem(MANUAL_CEP_KEY, JSON.stringify(normalizedManualCepRegistry()));
+    try { localStorage.setItem(MANUAL_CEP_KEY, JSON.stringify(normalizedManualCepRegistry())); }
+    catch { console.warn('CEPs manuais mantidos em memória.'); }
   }
 
   function normalizeTrackingLocationRegistry(registry) {
@@ -619,6 +651,17 @@
     return day && cachedTrackingMap && trackingDay(cachedTrackingMap.scope) === day ? cachedTrackingMap : null;
   }
 
+  // A chave já é a BR e a revisão pertence ao mapa inteiro.
+  function cloudTrackingMap() {
+    const registry = currentDayMap()?.registry;
+    const compact = Object.create(null);
+    if (registry) for (const key of Object.keys(registry)) {
+      const { city, bairro } = registry[key];
+      compact[key] = { city, bairro };
+    }
+    return compact;
+  }
+
   function reapplyDayMap() {
     const map = currentDayMap();
     if (!map) return resetTrackingMap();
@@ -730,7 +773,10 @@
     if (!matchedKeys.length) throw new Error('Nenhuma BR pertence à expectativa atual. O mapa anterior foi mantido.');
     const previous = currentDayMap()?.registry || state.trackingLocationRegistry;
     for (const key of importedTrackings) {
-      if (!incoming[key].bairro) incoming[key].bairro = previous[key]?.bairro || '';
+      const old = previous[key];
+      if (old && !incoming[key].bairro && removeAccents(old.city) === removeAccents(incoming[key].city)) {
+        incoming[key].bairro = old.bairro || '';
+      }
     }
     state.trackingLocationRegistry = next;
     state.trackingMapUpdatedAt = updatedAt;
@@ -1394,7 +1440,8 @@
   }
 
   function persistAvulsoRegistry() {
-    localStorage.setItem(AVULSO_KEY, JSON.stringify(normalizedAvulsoRegistry()));
+    try { localStorage.setItem(AVULSO_KEY, JSON.stringify(normalizedAvulsoRegistry())); }
+    catch { console.warn('Avulsos mantidos em memória.'); }
   }
 
   function normalizedAvulsoRegistry() {
@@ -1452,15 +1499,6 @@
     els.manualCepMessage.className = type ? `muted ${type}` : 'muted';
   }
 
-  function applyManualCepRegistryToRows() {
-    if (!state.rows.length) return;
-    state.rows.forEach(row => {
-      const entry = state.manualCepRegistry?.[cepOf(row)];
-      if (!entry) return;
-      if (entry.cidade) row.city = entry.cidade;
-      if (entry.bairro) row.bairro = entry.bairro;
-    });
-  }
 
   function renderManualCepRegistry() {
     const entries = manualCepEntries();
@@ -1493,7 +1531,7 @@
       updatedAt: new Date().toISOString()
     };
     persistManualCepRegistry();
-    applyManualCepRegistryToRows();
+    locations = new WeakMap();
     if (els.manualCepInput) els.manualCepInput.value = '';
     if (els.manualCepCity) els.manualCepCity.value = '';
     if (els.manualCepBairro) els.manualCepBairro.value = '';
@@ -1507,6 +1545,7 @@
     const digits = normalizeCepDigits(cep);
     if (!digits || !state.manualCepRegistry[digits]) return;
     delete state.manualCepRegistry[digits];
+    locations = new WeakMap();
     persistManualCepRegistry();
     setManualCepMessage(`CEP ${digits} removido da lista manual.`, 'warn');
     renderAll();
@@ -1615,7 +1654,9 @@
   }
 
   function setCloudStatus(message, type = '') {
-    els.cloudStatus.textContent = clean(message);
+    if (!els.cloudStatus) return;
+    const backedUp = draftVersion === localEditVersion && localEditVersion > lastCloudSavedVersion && !importInProgress;
+    els.cloudStatus.textContent = clean(message) + (backedUp ? ' Cópia temporária nesta aba.' : '');
     els.cloudStatus.className = `cloud-status ${type}`.trim();
   }
 
@@ -1638,6 +1679,11 @@
   }
 
   function installCloudSaveExitGuard() {
+    window.addEventListener('online', () => {
+      if (!cloudSavePending || !currentSession || cloudSaveInProgress) return;
+      cloudRetryAttempt = 0;
+      scheduleCloudSave(300, { markDirty: false });
+    });
     window.addEventListener('beforeunload', event => {
       if (!hasCloudSavePending()) return;
       event.preventDefault();
@@ -1700,6 +1746,13 @@
   }
 
   function clearSessionData() {
+    sessionGeneration++;
+    draftVersion = -1;
+    window.clearTimeout(draftTimer);
+    cloudSavePending = false;
+    cloudRetryAttempt = 0;
+    lastRemoteRevision = importDuration = draftWarning = '';
+    state.history = [];
     dailyScanQueue = null;
     verifiedOwner = '';
     resetScanResult();
@@ -1848,6 +1901,7 @@
       setCloudStatus('Não foi possível encerrar a sessão. Verifique sua conexão e tente novamente.', 'error');
       return;
     }
+    discardDraft();
     currentSession = null;
     setAuthUi(null);
     clearSessionData();
@@ -1875,8 +1929,8 @@
     };
   }
 
-  function normalizedCloudRows() {
-    return state.rows.map(row => {
+  function normalizedCloudRows(source = state.rows) {
+    return source.map(row => {
       const key = trackingKey(value(row, 'tracking'));
       const treatmentRecord = key ? state.treatmentRegistry[key] : null;
       return {
@@ -2160,13 +2214,28 @@
     return decoded;
   }
 
+  async function withCloudDeadline(run, ms = 15000) {
+    const controller = new AbortController();
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('tempo limite de conexão com a nuvem'));
+          controller.abort();
+        }, ms);
+      });
+      return await Promise.race([run(controller.signal), deadline]);
+    } finally { clearTimeout(timer); }
+  }
+
   async function fetchLatestCloudRecord() {
     if (!currentSession?.access_token || !supabaseClient) return null;
-    const { data, error } = await supabaseClient
+    const query = supabaseClient
       .from(CLOUD_TABLE)
       .select('payload,updated_at')
       .eq('id', CLOUD_ID)
       .limit(1);
+    const { data, error } = await withCloudDeadline(signal => query.abortSignal ? query.abortSignal(signal) : query);
     if (error) throw error;
     if (!Array.isArray(data) || !data.length) return null;
     return { ...data[0], payload: await decodeCloudPayload(data[0].payload) };
@@ -2211,7 +2280,6 @@
     persistManualCepRegistry();
     await restoreTrackingMap(payload);
     if (options.applyToRows && state.rows.length) {
-      applyManualCepRegistryToRows();
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
@@ -2228,8 +2296,15 @@
     try {
       const record = await fetchLatestCloudRecord();
       if (verifiedOwner !== owner || !currentSession?.access_token) throw new Error('Sessão alterada durante a sincronização.');
+      if (importInProgress || options.importId !== state.importId) return { changed: true };
       const payload = record?.payload || null;
-      if (payload) await mergeProtectedDataFromPayload(payload, options);
+      if (payload && (!record.updated_at || record.updated_at !== lastRemoteRevision)) {
+        await mergeProtectedDataFromPayload(payload, options);
+        if (!importInProgress && options.importId === state.importId && owner === verifiedOwner) {
+          lastRemoteRevision = record.updated_at || '';
+          if (options.applyToRows) renderAll();
+        }
+      }
       return options.returnPayload ? { ok: true, payload, updatedAt: record?.updated_at || '' } : true;
     } catch (error) {
       console.warn('syncProtectedDataFromCloud', error);
@@ -2283,7 +2358,6 @@
     state.routeSelectionTouched = false;
     applyHistoryFromCloud(payload?.history);
     ensureRowIds();
-    applyManualCepRegistryToRows();
     applyDamageRegistryToRows();
     applyAvulsoRegistryToRows();
     applyTreatmentRegistryToRows();
@@ -2307,6 +2381,133 @@
   function hasDataToSave() {
     return Boolean(state.rows.length || Object.keys(state.avulsoRegistry || {}).length ||
       Object.keys(state.trackingLocationRegistry || {}).length || todaysScanQueue().entries.size);
+  }
+
+  async function buildSnapshot() {
+    const source = state.rows, rows = [], version = localEditVersion;
+    for (let i = 0; i < source.length; i += 1200) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 0));
+      if (source !== state.rows || version !== localEditVersion || importInProgress) return null;
+      rows.push(...normalizedCloudRows(source.slice(i, i + 1200)));
+    }
+    return {
+      version: 3,
+      savedAt: new Date().toISOString(),
+      importedAt: state.importedAt || (state.rows.length ? new Date().toISOString() : ''),
+      files: state.importFiles.slice(),
+      rows,
+      damageRegistry: normalizedDamageRegistry(),
+      avulsoRegistry: normalizedAvulsoRegistry(),
+      treatmentRegistry: normalizedTreatmentRegistry(),
+      dailyScanQueue: scanQueuePayload(),
+      manualCepRegistry: normalizedManualCepRegistry(),
+      trackingLocationRegistry: cloudTrackingMap(),
+      trackingMapDay: trackingDay(state.importedAt),
+      trackingMapUpdatedAt: state.trackingMapUpdatedAt,
+      history: normalizedHistory()
+    };
+  }
+
+  // A chave fica só na sessão da aba. O IndexedDB recebe apenas o conteúdo cifrado.
+  async function draftStore(key, action, value) {
+    const db = await openTrackingLocationDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(TRACKING_LOCATION_STORE, action === 'get' ? 'readonly' : 'readwrite');
+      const store = tx.objectStore(TRACKING_LOCATION_STORE);
+      if (action === 'put') {
+        // Abas fechadas perdem a chave de sessão. Limite a retenção de rascunhos órfãos.
+        const cursor = store.openCursor(IDBKeyRange.bound('pending:', 'pending:\uffff'));
+        cursor.onsuccess = () => {
+          const item = cursor.result;
+          if (!item) return;
+          if (item.key !== key && item.value.value?.expires < Date.now()) item.delete();
+          item.continue();
+        };
+      }
+      const request = action === 'put' ? store.put({ key, value }) : store[action](key);
+      tx.oncomplete = () => resolve(request.result?.value);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  function discardDraft() {
+    window.clearTimeout(draftTimer);
+    draftVersion = -1;
+    draftWarning = '';
+    try {
+      const ticket = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
+      sessionStorage.removeItem(draftKey);
+      if (ticket?.id?.startsWith('pending:')) draftStore(ticket.id, 'delete').catch(() => {});
+    } catch {}
+  }
+
+  function draftCipher(ticket) {
+    return crypto.subtle.importKey('raw', base64ToBytes(ticket.secret), 'AES-GCM', false, ['encrypt','decrypt']);
+  }
+
+  async function saveDraft(version, generation) {
+    const owner = currentSession?.user?.id;
+    const active = () => owner && owner === currentSession?.user?.id && generation === sessionGeneration &&
+      version === localEditVersion && version > lastCloudSavedVersion;
+    if (!active() || importInProgress) return;
+    try {
+      const snapshot = await buildSnapshot();
+      if (!snapshot || !active()) return;
+      const data = await encodeCloudPayload(snapshot);
+      if (!active()) return;
+      let ticket = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
+      if (!ticket || ticket.owner !== owner) {
+        ticket = { owner, id: 'pending:' + crypto.randomUUID(), secret: bytesToBase64(crypto.getRandomValues(new Uint8Array(32))) };
+        sessionStorage.setItem(draftKey, JSON.stringify(ticket));
+      }
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await draftCipher(ticket),
+        new TextEncoder().encode(JSON.stringify(data)));
+      if (!active()) return;
+      await draftStore(ticket.id, 'put', { iv, ciphertext, expires: Date.now() + 86400000 });
+      if (active()) {
+        draftWarning = '';
+        draftVersion = version;
+        if (!importInProgress && !cloudSaveInProgress) {
+          setCloudStatus('Alterações pendentes de confirmação na nuvem.', 'warn');
+        } else if (cloudSaveInProgress && !importInProgress) {
+          setCloudStatus('Nuvem: sincronização em andamento.', 'warn');
+        }
+      }
+    } catch {
+      if (!active()) return;
+      draftWarning = ' Sem cópia local confirmada. Não feche a aba.';
+      setCloudStatus('Sincronização pendente.' + draftWarning, 'warn');
+    }
+  }
+
+  async function restoreOrLoad() {
+    if (hasCloudSavePending()) return;
+    const owner = currentSession?.user?.id, generation = sessionGeneration, version = localEditVersion;
+    const active = () => generation === sessionGeneration && owner === currentSession?.user?.id &&
+      localEditVersion === version && !hasCloudSavePending();
+    try {
+      const ticket = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
+      if (owner && ticket?.owner === owner && ticket.id?.startsWith('pending:')) {
+        const saved = await draftStore(ticket.id, 'get');
+        if (saved && saved.expires < Date.now() && active()) discardDraft();
+        else if (saved && active()) {
+          const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv }, await draftCipher(ticket), saved.ciphertext);
+          const snapshot = await decodeCloudPayload(JSON.parse(new TextDecoder().decode(bytes)));
+          if (!active()) return;
+          if (window.confirm('Há alterações locais de ' + new Date(snapshot.savedAt).toLocaleString('pt-BR') +
+              ' sem confirmação da nuvem. Recuperar e sincronizar? Cancelar descarta a cópia local.')) {
+            await applyCloudRows(snapshot);
+            if (!active()) return;
+            setCloudStatus('Cópia local recuperada. Sincronização pendente.', 'warn');
+            scheduleCloudSave(300);
+            return;
+          }
+          discardDraft();
+        }
+      }
+    } catch { console.warn('Não foi possível recuperar a cópia temporária desta aba.'); }
+    if (active()) await loadCloudState({ silent: true });
   }
 
   async function saveCloudState() {
@@ -2366,7 +2567,11 @@
       }
       captureTreatmentRegistryFromRows();
       setCloudStatus('Nuvem: sincronizando tratativas antes de salvar...', 'warn');
-      const syncResult = await syncProtectedDataFromCloud({ silent: true, applyToRows: false, returnPayload: true });
+      const syncResult = await syncProtectedDataFromCloud({ silent: true, applyToRows: true, returnPayload: true, importId: expectedImportId });
+      if (syncResult.changed || importInProgress || state.importId !== expectedImportId) {
+        cloudSavePending = true;
+        return false;
+      }
       if (!syncResult.ok) {
         retryFailure = true;
         cloudSavePending = true;
@@ -2394,22 +2599,11 @@
 
       applyTreatmentRegistryToRows();
       if (matchWaitingScans()) renderAll();
-      const payload = {
-        version: 3,
-        savedAt: new Date().toISOString(),
-        importedAt: state.importedAt || (state.rows.length ? new Date().toISOString() : ''),
-        files: state.importFiles.slice(),
-        rows: normalizedCloudRows(),
-        damageRegistry: normalizedDamageRegistry(),
-        avulsoRegistry: normalizedAvulsoRegistry(),
-        treatmentRegistry: normalizedTreatmentRegistry(),
-        dailyScanQueue: scanQueuePayload(),
-        manualCepRegistry: normalizedManualCepRegistry(),
-        trackingLocationRegistry: currentDayMap()?.registry || {},
-        trackingMapDay: trackingDay(state.importedAt),
-        trackingMapUpdatedAt: state.trackingMapUpdatedAt,
-        history: normalizedHistory()
-      };
+      const payload = await buildSnapshot();
+      if (!payload || localEditVersion !== saveStartedVersion) {
+        cloudSavePending = true;
+        return false;
+      }
 
       setCloudStatus('Nuvem: compactando e salvando última importação...', 'warn');
       const cloudPayload = await encodeCloudPayload(payload);
@@ -2428,9 +2622,9 @@
       } else {
         saveRequest = saveRequest.insert({ id: CLOUD_ID, ...stateUpdate });
       }
-      const { data: savedRecord, error } = await saveRequest
-        .select('id,updated_at')
-        .maybeSingle();
+      const write = saveRequest.select('id,updated_at');
+      const { data: savedRecord, error } = await withCloudDeadline(signal =>
+        (write.abortSignal ? write.abortSignal(signal) : write).maybeSingle(), 30000);
 
       if (error) throw error;
       if (!currentSession || verifiedOwner !== saveOwner) return false;
@@ -2440,7 +2634,7 @@
       }
       if (!savedRecord) {
         const latestRecord = await fetchLatestCloudRecord();
-        if (importInProgress) {
+        if (importInProgress || expectedImportId !== state.importId || verifiedOwner !== saveOwner) {
           cloudSavePending = true;
           return false;
         }
@@ -2456,11 +2650,13 @@
       lastCloudSaveError = '';
       state.importedAt = payload.importedAt;
       lastCloudSavedVersion = Math.max(lastCloudSavedVersion, saveStartedVersion);
+      lastRemoteRevision = savedRecord.updated_at || '';
       if (localEditVersion > saveStartedVersion) {
         cloudSavePending = true;
         setCloudStatus('Nuvem: salvamento concluído. Enviando alterações feitas durante o salvamento...', 'warn');
       } else {
-        setCloudStatus(`Nuvem: última importação salva em ${new Date(payload.savedAt).toLocaleString('pt-BR')}.`, 'ok');
+        discardDraft();
+        setCloudStatus(`Nuvem: última importação salva em ${new Date(payload.savedAt).toLocaleString('pt-BR')}.${importDuration}`, 'ok');
       }
       return true;
     } catch (error) {
@@ -2473,18 +2669,23 @@
       return false;
     } finally {
       cloudSaveInProgress = false;
-      if (retryFailure) cloudRetryAttempt += 1;
+      if (!currentSession || verifiedOwner !== saveOwner) {
+        cloudSavePending = false;
+        return false;
+      }
       const hasEditsAfterSaveStarted = localEditVersion > saveStartedVersion;
+      if (retryFailure && !hasEditsAfterSaveStarted) cloudRetryAttempt += 1;
       if ((cloudSavePending || hasEditsAfterSaveStarted || importInProgress) && hasDataToSave() && currentSession?.access_token && supabaseClient) {
         cloudSavePending = true;
         window.clearTimeout(cloudSaveTimer);
         if (!importInProgress) {
-          const retryDelay = retryFailure ? cloudRetryDelay(cloudRetryAttempt) : 900;
+          const retryDelay = retryFailure && !hasEditsAfterSaveStarted ? cloudRetryDelay(cloudRetryAttempt) : 900;
           if (retryDelay) {
             cloudSaveTimer = window.setTimeout(() => saveCloudState(), retryDelay);
           } else {
             const lastError = lastCloudSaveError ? ` Último erro: ${lastCloudSaveError}.` : '';
-            setCloudStatus(`Nuvem: salvamento automático pausado após 4 falhas.${lastError} Clique em salvar na nuvem para tentar novamente.`, 'error');
+            cloudSaveTimer = null;
+            setCloudStatus(`Nuvem: salvamento automático pausado após 4 falhas.${lastError} Clique em salvar na nuvem para tentar novamente.${draftWarning}`, 'error');
           }
         }
       } else {
@@ -2497,6 +2698,11 @@
     if (!currentSession?.access_token || !hasDataToSave()) return;
     if (options.markDirty !== false) markCloudDirty();
     else cloudSavePending = true;
+    if (currentSession.user?.id && window.indexedDB) {
+      window.clearTimeout(draftTimer);
+      const version = localEditVersion, generation = sessionGeneration;
+      draftTimer = window.setTimeout(() => saveDraft(version, generation), 350);
+    }
     window.clearTimeout(cloudSaveTimer);
     if (cloudSaveInProgress) {
       setCloudStatus('Nuvem: salvamento em andamento. Novas alterações entrarão no próximo envio.', 'warn');
@@ -2520,11 +2726,13 @@
     const loadSessionToken = currentSession.access_token;
     if (!options.silent) setCloudStatus('Nuvem: carregando última importação...', 'warn');
     try {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/${CLOUD_TABLE}?id=eq.${encodeURIComponent(CLOUD_ID)}&select=payload,updated_at`, {
-        headers: cloudHeaders()
+      const data = await withCloudDeadline(async signal => {
+        const response = await fetch(`${SUPABASE_URL}/rest/v1/${CLOUD_TABLE}?id=eq.${encodeURIComponent(CLOUD_ID)}&select=payload,updated_at`, {
+          headers: cloudHeaders(), signal
+        });
+        if (!response.ok) throw new Error(await response.text());
+        return response.json();
       });
-      if (!response.ok) throw new Error(await response.text());
-      const data = await response.json();
       const payload = data.length ? await decodeCloudPayload(data[0].payload) : null;
       if (importInProgress || localEditVersion !== loadStartedVersion || hasCloudSavePending() || currentSession?.access_token !== loadSessionToken) {
         if (!options.silent) setCloudStatus('Nuvem: mantive os dados atuais porque houve uma alteração local durante o carregamento.', 'warn');
@@ -2535,6 +2743,7 @@
         return false;
       }
       const matched = await applyCloudRows(payload);
+      lastRemoteRevision = data[0].updated_at || '';
       const savedAt = data[0].updated_at || payload?.savedAt;
       setCloudStatus(`Nuvem: importação carregada de ${new Date(savedAt).toLocaleString('pt-BR')}.`, 'ok');
       if (matched) scheduleCloudSave(900);
@@ -2695,6 +2904,7 @@
       if (!raw(row, 'cep') && registryItem.cep) row.cep = registryItem.cep;
       if (!raw(row, 'city') && registryItem.city) row.city = registryItem.city;
       if (!raw(row, 'bairro') && registryItem.bairro) row.bairro = registryItem.bairro;
+      locations.delete(row);
     });
   }
 
@@ -2798,6 +3008,10 @@
 
   function findColumn(keys, type, hints) {
     const normalized = keys.map(key => ({ key, low: low(key) }));
+    if (type === 'tracking') {
+      const sls = normalized.find(item => item.low === 'sls tracking number');
+      if (sls) return sls.key;
+    }
     const exact = normalized.find(item => hints.some(hint => item.low === hint));
     if (exact) return exact.key;
     if (type === 'driver') {
@@ -3045,21 +3259,37 @@
 
   function cepOf(row) {
     const digits = clean(raw(row, 'cep')).replace(/\D/g, '');
-    return digits ? digits.padStart(8, '0').slice(-8) : '';
+    return digits && !/^0+$/.test(digits) ? digits.padStart(8, '0').slice(-8) : '';
+  }
+
+  // As linhas originais ficam intactas; trocar mapa ou cadastro invalida o resultado.
+  function locationOf(row) {
+    const registry = state.trackingLocationRegistry;
+    const manual = state.manualCepRegistry;
+    const cached = locations.get(row);
+    if (cached && cached.registry === registry && cached.manual === manual && cached.columns === state.columns) return cached;
+    const cep = cepOf(row);
+    const shared = sharedCeps.has(cep);
+    const override = manual[cep];
+    const mapped = cepMap[cep];
+    const tracked = registry[trackingLocationKey(raw(row, 'tracking'))];
+    const sourceCity = raw(row, 'city'), sourceBairro = raw(row, 'bairro');
+    const trackedCity = hasLocationValue(tracked?.city, 'Sem cidade') && tracked.city;
+    const trackedBairro = hasLocationValue(tracked?.bairro, 'Sem bairro') && tracked.bairro;
+    const preferTracking = shared || row.__txfDamage;
+    const city = (preferTracking && trackedCity) || (hasLocationValue(sourceCity, 'Sem cidade') && sourceCity) || trackedCity;
+    const bairro = (preferTracking && trackedBairro) || (hasLocationValue(sourceBairro, 'Sem bairro') && sourceBairro) || trackedBairro;
+    const result = {
+      registry, manual, columns: state.columns,
+      city: (shared && city) || override?.cidade || city || mapped?.cidade || 'Sem cidade',
+      bairro: (shared && bairro) || override?.bairro || bairro || (!shared && mapped?.bairro) || 'Sem bairro'
+    };
+    locations.set(row, result);
+    return result;
   }
 
   function value(row, type) {
-    if (type === 'city' || type === 'bairro') {
-      const cep = cepOf(row);
-      const mapped = cepEntry(cep) || {};
-      const fallback = type === 'city' ? 'Sem cidade' : 'Sem bairro';
-      const mappedValue = mapped[type === 'city' ? 'cidade' : 'bairro'] || '';
-      const rawValue = raw(row, type);
-      const trackingValue = state.trackingLocationRegistry?.[trackingLocationKey(value(row, 'tracking'))]?.[type] || '';
-      if (state.manualCepRegistry?.[cep] && mappedValue) return mappedValue;
-      if (hasLocationValue(rawValue, fallback)) return rawValue;
-      return trackingValue || mappedValue || rawValue || fallback;
-    }
+    if (type === 'city' || type === 'bairro') return locationOf(row)[type];
     if (type === 'driver') return driverInfo(row).name;
     if (type === 'driverId') return driverInfo(row).id || 'Sem ID';
     const fallbacks = {
@@ -4260,7 +4490,7 @@
     return {
       cep: digits,
       city: mapped.cidade || 'Sem cidade',
-      bairro: mapped.bairro || 'Sem bairro'
+      bairro: (sharedCeps.has(digits) ? state.manualCepRegistry[digits]?.bairro : mapped.bairro) || 'Sem bairro'
     };
   }
 
@@ -4329,6 +4559,7 @@
         if (!raw(row, 'cep')) row.cep = lookup.cep;
         if (!raw(row, 'city')) row.city = lookup.city;
         if (!raw(row, 'bairro')) row.bairro = lookup.bairro;
+        locations.delete(row);
       });
     } else {
       const row = {
@@ -5027,7 +5258,8 @@
     `;
     try {
       const blob = new Blob([workerCode], { type: 'application/javascript' });
-      return new Worker(URL.createObjectURL(blob));
+      const url = URL.createObjectURL(blob);
+      try { return new Worker(url); } finally { URL.revokeObjectURL(url); }
     } catch (error) {
       console.warn('createImportWorker', error);
       return null;
@@ -5131,6 +5363,7 @@
       return;
     }
 
+    const started = Date.now(), generation = sessionGeneration;
     setImportBusy(true, 'Importação: preparando arquivo...');
     await nextFrame();
 
@@ -5151,6 +5384,7 @@
       }
 
       const staged = validateExpectation(allRows);
+      if (generation !== sessionGeneration) return;
       allRows = staged.rows;
       if (state.rows.length >= 1000 && allRows.length < state.rows.length / 2 &&
           trackingDay(state.importedAt) === trackingDay(new Date().toISOString()) &&
@@ -5162,6 +5396,12 @@
       setCloudStatus(`Importação: ${number(allRows.length)} pacotes únicos. Montando dashboard...`, 'warn');
       await nextFrame();
 
+      if (generation !== sessionGeneration) return;
+      state.currentRows = [];
+      state.modalVisibleRows = [];
+      state.currentFilter = null;
+      if (els.modal?.open) els.modal.close();
+      if (els.modalRows) els.modalRows.textContent = '';
       state.rows = allRows;
       state.importId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       resetScanResult();
@@ -5179,15 +5419,15 @@
       }
       state.columns = { ...state.detectedColumns };
       reapplyDayMap();
-      setCloudStatus('Importação: sincronizando tratativas salvas...', 'warn');
-      await syncProtectedDataFromCloud({ silent: true, applyToRows: false });
-      applyManualCepRegistryToRows();
+      setCloudStatus('Importação: aplicando tratativas locais...', 'warn');
       applyDamageRegistryToRows();
       applyAvulsoRegistryToRows();
       applyTreatmentRegistryToRows();
       const matchedScans = matchWaitingScans();
       await nextFrame();
+      if (generation !== sessionGeneration) return;
       renderAll({ view: 'dashboard' });
+      importDuration = ' Importação local: ' + ((Date.now() - started) / 1000).toFixed(1).replace('.', ',') + ' s.';
       saveCurrentImport(state.stats);
       setView('dashboard', { skipRender: true });
       setCloudStatus(`Importação concluída: ${number(allRows.length)} pacotes únicos${staged.repeated ? `; ${number(staged.repeated)} linha(s) repetida(s) consolidada(s)` : ''}.${matchedScans ? ` Bipagens do dia vinculadas: ${number(matchedScans)}.` : ''} Salvando na nuvem...`, 'ok');
@@ -5502,19 +5742,42 @@
     `).join('') || '<p class="muted">Nada encontrado.</p>';
   }
 
-  function copyRows(rows) {
-    const includeTreatment = rows.some(row => row.__txfTratativa || row.__txfStatusAction || isAvulsoRow(row));
-    const text = rows.map(row => [
-      value(row, 'tracking'),
-      statusOf(row),
-      cepOf(row),
-      value(row, 'city'),
-      value(row, 'bairro'),
-      value(row, 'driverId'),
-      value(row, 'driver'),
-      ...(includeTreatment ? [latestStatusActionOf(row), copiedTreatment(row)] : [])
-    ].join('\t')).join('\n');
-    navigator.clipboard?.writeText(text);
+  function listTreatment(row) {
+    const lines = displayedTreatment(row, isDamageRow(row) ? 'Avaria registrada' : '').split(/\r?\n/).filter(Boolean);
+    const action = latestStatusActionOf(row);
+    if (action && !lines.some(line => low(line) === low(action))) lines.push(action);
+    return lines.map(line => {
+      if (!line.startsWith('Bipado por ')) return line;
+      return line.slice('Bipado por '.length)
+        .replace(': Conferência de bipagem | ', ': ')
+        .replace(/\s*\|\s*/g, ' · ')
+        .replace(/( · |: )Resultado: /g, '$1')
+        .replace(/( · |: )Erro informado: /g, '$1Erro: ');
+    }).join(' | ');
+  }
+
+  function listCell(value) {
+    // Keep each package on one spreadsheet row and imported values as plain text.
+    const text = String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+    return /^[=+@\-"]/.test(text) ? "'" + text : text;
+  }
+
+  async function copyRows() {
+    const rows = filteredModalRows();
+    const lines = ['BR\tSTATUS\tCEP\tCIDADE\tBAIRRO\tID\tDRIVER\tTRATATIVA'];
+    for (const row of rows) {
+      const status = statusOf(row);
+      lines.push([
+        value(row, 'tracking'), statusConfig[status]?.label || status, cepOf(row),
+        value(row, 'city'), value(row, 'bairro'), value(row, 'driverId'),
+        value(row, 'driver'), listTreatment(row)
+      ].map(listCell).join('\t'));
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join('\r\n'));
+    } catch {
+      window.alert('Não foi possível copiar a lista. Confira a permissão de cópia no navegador.');
+    }
   }
 
   function copiedTreatment(row) {
@@ -5920,7 +6183,7 @@
       renderModalFilterOptions();
       renderModalRows();
     });
-    els.copyRowsBtn.addEventListener('click', () => copyRows(state.modalVisibleRows.length ? state.modalVisibleRows : state.currentRows));
+    els.copyRowsBtn.addEventListener('click', copyRows);
     els.copySummaryBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.summary || 'Importe os arquivos para gerar o resumo.'));
     els.copyMissionBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.summary || 'Importe os arquivos para gerar a missão.'));
     els.copyMapBtn.addEventListener('click', () => navigator.clipboard?.writeText(state.mapSummary || 'Importe os arquivos para gerar o mapa operacional.'));
@@ -6060,7 +6323,7 @@
       loadAvulsoRegistry();
       await loadTrackingLocationRegistry();
       renderAll();
-      loadCloudState({ silent: true });
+      await restoreOrLoad();
       return;
     }
     appStarted = true;
@@ -6080,7 +6343,7 @@
     setView(readSavedViewId(), { persist: false });
     repairVisibleText(document.body, true);
     refreshIcons();
-    loadCloudState({ silent: true });
+    await restoreOrLoad();
   }
 
 
