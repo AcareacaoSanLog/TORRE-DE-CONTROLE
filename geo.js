@@ -23,6 +23,29 @@
     if (!rest || rest === name || rest.length > 48 || /^(?:SEM BAIRRO|RUA|R|AV|AVENIDA|TRAVESSA|ESTRADA|RODOVIA|NAO SEI|NULL|VAZIO|DISTRITO|BAIRRO|CEP GERAL|ZONA RURAL)\b|\d{5}/.test(rest)) return [district,''];
     return [district,district ? rest.toLowerCase().replace(/\b[a-z]/g,c=>c.toUpperCase()) : label.trim()];
   }
+  // Only unambiguous aliases used by the TXF postal map, never substring matches.
+  const aliases=new Map([
+    ['ITABATA',['Mucuri','Itabatã']],['ITABATAN',['Mucuri','Itabatã']],
+    ['POSTO DA MATA',['Nova Viçosa','Posto da Mata']],['HELVECIA',['Nova Viçosa','Helvécia']],
+    ['ARGOLO',['Nova Viçosa','Argolo']],['JUERANA',['Caravelas','Juerana']],
+    ['BARCELONA',['Caravelas','Santo Antônio / Barcelona']],['GUARANI',['Prado','Guarani']]
+  ]);
+  function separate(city='',label='',postalCity='') {
+    const alias=aliases.get(norm(city)),postal=aliases.get(norm(postalCity));
+    const municipio=alias?.[0] || city;
+    const [explicit,bairro]=split(municipio,label);
+    const fallback=alias || postal;
+    const district=explicit || (fallback && norm(fallback[0])===norm(municipio) ? fallback[1] : '');
+    return {city:municipio,district,bairro};
+  }
+  function predict(mapped,shared,cell,fine) {
+    const postal=separate(mapped?.cidade,shared?'':mapped?.bairro);
+    const ref=fine || cell;
+    const city=ref?.[0]?.[0] || postal.city;
+    const same=norm(city)===norm(postal.city);
+    return {city,district:ref?.[1]?.[0] || (same?postal.district:''),
+      bairro:ref?.[2]?.[0] || (same?postal.bairro:'')};
+  }
   function point(cep, lat, lon) {
     const y = Number(String(lat).replace(',','.')), x = Number(String(lon).replace(',','.'));
     if (!(y >= -19 && y <= -16 && x >= -41.5 && x <= -38)) return null;
@@ -189,11 +212,14 @@
     return {entries,add,diff,model};
   }
 
+  function safeLabel(label) {
+    return !/\b(RUA|AVENIDA|TRAVESSA|ESTRADA|RODOVIA|CASA|APTO|BLOCO|QUADRA|LOTE|NUMERO|FRENTE|ATRAS|PERTO|PROXIM[OA]|DEPOIS|ESQUINA|LADO|FUNDOS|TELEFONE|CONTATO|CLIENTE|ENTREGAR|CPF|REFERENCIA|MORADOR|DESTINATARIO)\b/.test(norm(label));
+  }
   function observation(p,x,area=p.cell) {
     if(!x?.city || !x?.bairro || !/^[\p{L} .'-]{2,64}$/u.test(x.city)) return;
-    const [d,b]=split(x.city,x.bairro);
-    const safe=b && /^[\p{L}0-9 .'-]{2,48}$/u.test(b) && !/\d{4}|^BR\d/i.test(b) ? b : '';
-    if(d || safe) return {area,municipio:x.city,distrito:d,bairro:safe,evidencia:'p:'+p.token};
+    const {city,district:d,bairro:b}=separate(x.city,x.bairro);
+    const safe=b && /^[\p{L}0-9 .'-]{2,48}$/u.test(b) && !/\d{4}|^BR\d/i.test(b) && safeLabel(b) ? b : '';
+    if(d || safe) return {area,municipio:city,distrito:d,bairro:safe,evidencia:'p:'+p.token};
   }
   const quadrant=q=>Number.isInteger(q) && q>=0 && q<4 ? q : undefined;
   // Old 160 m evidence never implies a quadrant. Only an original ZIP can teach one.
@@ -359,7 +385,10 @@
       s.queue=s.queue.then(async()=>{
         if(!active(s)) return;
         status(s,'Conferindo novas referências…');
-        if(seed) seedRecords(seed).forEach(s.local.add);
+        if(seed?.format==='txf-history-v1') {
+          seed.coarse.forEach(s.local.add);
+          seed.fine.forEach(s.fine.local.add);
+        } else if(seed) seedRecords(seed).forEach(s.local.add);
         else await learn(s,source,registry);
         await persist(s);
         if(!active(s)) return;
@@ -431,23 +460,36 @@
     function draw() {
       const start = page*50;
       const result = filtered.slice(start,start+50);
+      const forecast=el('Filter').value==='forecast';
+      const titles=el('Rows').closest('table').tHead.rows[0].cells;
+      titles[2].textContent=forecast?'Município previsto':'Município';
+      titles[3].textContent=forecast?'Distrito previsto':'Distrito informado';
+      titles[4].textContent=forecast?'Bairro previsto':'Bairro informado';
+      titles[5].textContent=forecast?'Município XPT':'Distrito sugerido';
+      titles[6].textContent=forecast?'Distrito / bairro XPT':'Bairro sugerido';
       el('Rows').innerHTML = result.map(r => {
+        if(forecast) {
+          const x=r.xpt,p=r.forecast;
+          return '<tr>'+[r.br,r.cep.slice(0,5)+'-'+r.cep.slice(5),p.city,p.district,p.bairro,x.city,
+            [x.district,x.bairro].filter(Boolean).join(' / '),r.origin]
+            .map(v=>'<td>'+html(v || '–')+'</td>').join('')+'</tr>';
+        }
         const g = r.guess;
         const fine=el('Filter').value==='fine' && r.fine;
         const score=r.rating;
         const evidence = fine ? '80 m · '+fine.count+' pontos' : score ? ({high:'Alta confiança',check:'Conferir',review:'Revisar'}[score.tier]+
           ' · '+score.percent+'% ('+score.count+'/'+score.total+' pontos)') :
           r.conflict ? 'Revisar divergência' : g ? number(g.count)+' pontos' : r.label ? 'Informado' : r.point ? 'Sem consenso' : 'Sem coordenadas';
-        return '<tr>'+[r.br,r.cep.slice(0,5)+'-'+r.cep.slice(5),r.city || g?.city || fine?.city,r.label,fine?fine.district:g?.district,fine?fine.bairro:score?.text || g?.bairro,evidence]
+        return '<tr>'+[r.br,r.cep.slice(0,5)+'-'+r.cep.slice(5),r.city || g?.city || fine?.city,r.district,r.label,fine?fine.district:g?.district,fine?fine.bairro:score?.text || g?.bairro,evidence]
           .map(v=>'<td>'+html(v || '–')+'</td>').join('')+'</tr>';
-      }).join('') || '<tr><td colspan="7">Nenhuma BR nesta seleção.</td></tr>';
+      }).join('') || '<tr><td colspan="8">Nenhuma BR nesta seleção.</td></tr>';
       el('Page').textContent = number(filtered.length)+' BRs · Página '+(page+1)+' de '+Math.max(1,Math.ceil(filtered.length/50));
       el('Prev').disabled = !page;
       el('Next').disabled = start+50>=filtered.length;
     }
     function filter() {
       const kind = el('Filter').value, q = norm(el('Search').value).replaceAll(' ','');
-      filtered = rows.filter(r => (kind==='all' || (kind==='direct' ? r.label : kind==='guess' ? r.guess || r.rating :
+      filtered = rows.filter(r => (kind==='all' || kind==='forecast' || (kind==='direct' ? r.label || r.district : kind==='guess' ? r.guess || r.rating :
         kind==='fine' ? r.fine : kind==='pending' ? r.conflict && !r.rating : r.kind===kind || r.rating?.tier===kind)) && r.search.includes(q));
       page=0;
       draw();
@@ -474,27 +516,34 @@
         const br = trackingLocationKey(raw(row,'tracking'));
         const xpt = state.trackingLocationRegistry[br];
         const clean = v => /^(?:SEM BAIRRO|SEM CIDADE|VAZIO|NULL)$/.test(norm(v)) ? '' : v || '';
+        const original=clean(xpt?.bairro)||clean(raw(row,'bairro'));
+        const loc=separate(clean(xpt?.city)||clean(raw(row,'city')),original);
         const r = { br,cep,point:row.__geoPoint?.cell?.startsWith(cep+':') ? row.__geoPoint : null,
-          city:clean(xpt?.city)||clean(raw(row,'city')),label:clean(xpt?.bairro)||clean(raw(row,'bairro')) };
+          city:loc.city,district:loc.district,label:loc.district?loc.bairro:original,
+          xpt:separate(clean(xpt?.city),clean(xpt?.bairro)) };
         if (r.point) points++;
         r.conflict=base?.conflicts.has(r.point?.cell);
         if(r.conflict) r.key80=grid.add(r.point);
-        r.guess = suggest(model,r);
+        r.guess = suggest(model,{...r,label:original});
         r.rating=base?.ratings.get(r.point?.cell);
         if(r.rating) {
-          const district=split(r.city,r.label)[0];
+          const district=r.district;
           if((r.city && norm(r.city)!==r.rating.city) || (district && canonical(district,r.city)!==r.rating.district)) r.rating=null;
         }
         if (r.guess || r.rating) guesses++;
         r.kind = r.conflict ? 'conflict' : r.guess ? 'guess' : r.label ? 'direct' : r.point ? 'missing' : 'invalid';
-        r.search = norm([br,cep,r.city,r.label,r.guess?.city,r.guess?.district,r.guess?.bairro,r.rating?.text].join(' ')).replaceAll(' ','');
+        r.search = norm([br,cep,r.city,r.district,r.label,r.guess?.city,r.guess?.district,r.guess?.bairro,r.rating?.text].join(' ')).replaceAll(' ','');
         next.push(r);
       }
       const result=grid.evaluate();
       for(const r of next) {
         const cell=result.hits.get(r.key80);
+        const coarse=model[r.point?.cell];
+        r.forecast=predict(window.TXF_CEP_MAP?.[r.cep],true,coarse,cell);
+        r.origin=cell?'80 m + CEP':coarse?'160 m + CEP':'CEP';
+        r.search+=norm([r.forecast.city,r.forecast.district,r.forecast.bairro].join(' ')).replaceAll(' ','');
         if(!cell || (r.city && norm(r.city)!==norm(cell[0][0]))) continue;
-        const district=split(r.city,r.label)[0];
+        const district=r.district;
         if(district && cell[1] && norm(district)!==norm(cell[1][0])) continue;
         r.fine={city:cell[0][0],district:cell[1]?.[0],bairro:cell[2]?.[0],
           count:Math.min(cell[1]?.[1]||Infinity,cell[2]?.[1]||Infinity)};
@@ -515,6 +564,20 @@
     }
     function include(data) {
       if (!account || account!==owner()) return;
+      if(data?.format==='txf-history-v1') {
+        const ok=(list,fine)=>Array.isArray(list) && list.length>0 && list.length<=25000 && list.every(row=>{
+          if(!row || typeof row.area!=='string' || !sharedCeps.has(row.area.slice(0,8))) return false;
+          const parent=fine?row.area.slice(0,-2):row.area;
+          return (!fine || /:[0-3]$/.test(row.area)) && areaCode(parent,parent.slice(0,8)) &&
+            ['municipio','distrito','bairro','evidencia'].every(k=>typeof row[k]==='string') &&
+            /^[\p{L} .'-]{2,64}$/u.test(row.municipio) && /^[\p{L}0-9 ./'-]{0,64}$/u.test(row.distrito) &&
+            /^[\p{L}0-9 .'-]{0,48}$/u.test(row.bairro) && (row.distrito || row.bairro) &&
+            safeLabel(row.bairro) && /^p:([0-9a-f]{8}){1,32}$/.test(row.evidencia);
+        });
+        if(!ok(data.coarse,false) || !ok(data.fine,true)) throw Error();
+        update(data);
+        return;
+      }
       if (!valid(data)) {
         el('Message').textContent='Referência inválida ou sem áreas com consenso. A base anterior foi mantida.';
         return;
@@ -527,7 +590,7 @@
       event.target.value='';
       if (!file) return;
       try {
-        if (file.size>3000000) throw Error();
+        if (file.size>6500000) throw Error();
         const data=JSON.parse(await file.text());
         if (user===owner()) include(data);
       } catch { el('Message').textContent='Arquivo inválido. Escolha a referência geográfica em JSON.'; }
@@ -538,5 +601,5 @@
     el('Next').onclick=()=>{if((page+1)*50<filtered.length){page++;draw();}};
     return {reset,clearRows,refresh,rememberAreas,recallAreas,start,update};
   }
-  window.TxfGeo = { point, areaCode, split, train, suggest, norm, mount, ledger, seedRecords, fineGrid, quadrant };
+  window.TxfGeo = { point, areaCode, split, train, suggest, norm, mount, ledger, seedRecords, fineGrid, quadrant, separate, predict, observation, canonical };
 })();

@@ -3293,17 +3293,15 @@
     const preferTracking = shared || row.__txfDamage;
     const city = (preferTracking && trackedCity) || (hasLocationValue(sourceCity, 'Sem cidade') && sourceCity) || trackedCity;
     const bairro = (preferTracking && trackedBairro) || (hasLocationValue(sourceBairro, 'Sem bairro') && sourceBairro) || trackedBairro;
-    const result = {
-      registry, manual, columns: state.columns,
-      city: (shared && city) || override?.cidade || city || mapped?.cidade || 'Sem cidade',
-      bairro: (shared && bairro) || override?.bairro || bairro || (!shared && mapped?.bairro) || 'Sem bairro'
-    };
+    const chosenCity=(shared && city) || override?.cidade || city || mapped?.cidade || 'Sem cidade';
+    const chosenLabel=(shared && bairro) || override?.bairro || bairro || (!shared && mapped?.bairro) || '';
+    const result = {registry,manual,columns:state.columns,...displayLocation(chosenCity,chosenLabel,mapped?.cidade)};
     locations.set(row, result);
     return result;
   }
 
   function value(row, type) {
-    if (type === 'city' || type === 'bairro') return locationOf(row)[type];
+    if (type === 'city' || type === 'bairro' || type === 'district') return locationOf(row)[type];
     if (type === 'driver') return driverInfo(row).name;
     if (type === 'driverId') return driverInfo(row).id || 'Sem ID';
     const fallbacks = {
@@ -4498,13 +4496,21 @@
     }
   }
 
+  function displayLocation(city,label,postalCity) {
+    const loc=window.TxfGeo?.separate(city,label,postalCity);
+    const district=loc?.district || '';
+    const neighborhood=loc?.bairro || (!district && label) || '';
+    // Keep district context in legacy two-column tables and copy/export formats.
+    return {city:loc?.city || city,district,neighborhood,
+      bairro:[district,neighborhood].filter(Boolean).join(' / ') || 'Sem bairro'};
+  }
   function cepLookup(cep) {
     const digits = normalizeCepDigits(cep);
     const mapped = cepEntry(digits) || {};
     return {
       cep: digits,
-      city: mapped.cidade || 'Sem cidade',
-      bairro: (sharedCeps.has(digits) ? state.manualCepRegistry[digits]?.bairro : mapped.bairro) || 'Sem bairro'
+      ...displayLocation(mapped.cidade || 'Sem cidade',
+        (sharedCeps.has(digits) ? state.manualCepRegistry[digits]?.bairro : mapped.bairro) || '',cepMap[digits]?.cidade)
     };
   }
 
