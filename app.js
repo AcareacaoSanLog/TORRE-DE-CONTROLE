@@ -3342,7 +3342,8 @@
     const city = (preferTracking && trackedCity) || (hasLocationValue(sourceCity, 'Sem cidade') && sourceCity) || trackedCity;
     const bairro = (preferTracking && trackedBairro) || (hasLocationValue(sourceBairro, 'Sem bairro') && sourceBairro) || trackedBairro;
     const chosenCity=(shared && city) || override?.cidade || city || mapped?.cidade || 'Sem cidade';
-    const chosenLabel=(shared && bairro) || override?.bairro || bairro || (!shared && mapped?.bairro) || '';
+    const manualLabel = /^CEP GERAL\b/i.test(override?.bairro || '') ? '' : override?.bairro;
+    const chosenLabel=(shared && bairro) || manualLabel || bairro || (!shared && mapped?.bairro) || '';
     const result = {registry,manual,columns:state.columns,...displayLocation(chosenCity,chosenLabel,mapped?.cidade)};
     locations.set(row, result);
     return result;
